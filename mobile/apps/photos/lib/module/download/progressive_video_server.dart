@@ -370,6 +370,11 @@ Mp4Metadata extractMp4Metadata(Uint8List bytes) {
 Future<void> runProgressiveVideoServer(ProgressiveVideoParams download) =>
     _VideoServer(download).run();
 
+@visibleForTesting
+Future<void> runProgressiveVideoServerWithTimeout(
+  ({ProgressiveVideoParams download, Duration rangeTimeout}) args,
+) => _VideoServer(args.download, rangeTimeout: args.rangeTimeout).run();
+
 class _RangeUnsupported implements Exception {
   const _RangeUnsupported();
 }
@@ -384,16 +389,20 @@ class _VideoServer {
   static const int _maxTailMoovChunks = 16;
   static const int _maxDownloadWorkers = 2;
 
-  _VideoServer(this.download)
-    : _recSize = decryptionChunkSize,
-      _plainChunkSize = encryptionChunkSize,
-      _totalChunks =
-          (download.size + decryptionChunkSize - 1) ~/ decryptionChunkSize {
+  _VideoServer(
+    this.download, {
+    Duration rangeTimeout = const Duration(seconds: 30),
+  }) : _rangeTimeout = rangeTimeout,
+       _recSize = decryptionChunkSize,
+       _plainChunkSize = encryptionChunkSize,
+       _totalChunks =
+           (download.size + decryptionChunkSize - 1) ~/ decryptionChunkSize {
     _remoteUrl = download.remoteUrl;
     _remoteHeaders = download.remoteHeaders;
   }
 
   final ProgressiveVideoParams download;
+  final Duration _rangeTimeout;
   final int _recSize;
   final int _plainChunkSize;
   final int _totalChunks;
@@ -421,6 +430,7 @@ class _VideoServer {
     null,
   );
   final Set<int> _inFlightChunks = <int>{};
+  final Set<HttpClientRequest> _activeRequests = <HttpClientRequest>{};
   final ListQueue<int> _urgentQueue = ListQueue<int>();
   int _completedChunks = 0;
   int _downloadedEncryptedBytes = 0;
@@ -466,6 +476,10 @@ class _VideoServer {
           _closed = true;
           _urlRefreshWaiter?.complete(false);
           _urlRefreshWaiter = null;
+          for (final req in _activeRequests.toList()) {
+            req.abort();
+          }
+          _activeRequests.clear();
           _wakeReaders();
           _wakePump();
           if (!_stopped.isCompleted) {
@@ -488,6 +502,7 @@ class _VideoServer {
       _output = File(download.output).openSync(mode: FileMode.write);
       _http = HttpClient()
         ..maxConnectionsPerHost = _maxMacConcurrency
+        ..connectionTimeout = _rangeTimeout
         ..idleTimeout = const Duration(seconds: 15);
       _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final random = Random.secure();
@@ -567,6 +582,10 @@ class _VideoServer {
       }
     } finally {
       _closed = true;
+      for (final req in _activeRequests.toList()) {
+        req.abort();
+      }
+      _activeRequests.clear();
       _wakeReaders();
       _wakePump();
       await _server?.close(force: true);
@@ -808,10 +827,12 @@ class _VideoServer {
     if (chunkIdx < 0 || chunkIdx >= _totalChunks || _chunkDone[chunkIdx]) {
       return;
     }
-    if (!_inFlightChunks.contains(chunkIdx)) {
+    if (!_inFlightChunks.contains(chunkIdx) &&
+        !_urgentQueue.contains(chunkIdx)) {
       _urgentQueue.addLast(chunkIdx);
     }
-    _lookaheadTarget = max(_lookaheadTarget, chunkIdx + 1);
+    // Follow the active seek position rather than holding a stale forward target.
+    _lookaheadTarget = chunkIdx + 1;
     _wakePump();
   }
 
@@ -866,78 +887,113 @@ class _VideoServer {
       if (_closed) {
         throw StateError('Closed');
       }
+      HttpClientRequest? activeReq;
+      var shouldRefresh = false;
       try {
-        final req = await _http!.getUrl(Uri.parse(_remoteUrl));
-        _remoteHeaders.forEach((k, v) => req.headers.set(k, v));
-        req.headers.set(
-          HttpHeaders.rangeHeader,
-          'bytes=$startInclusive-$endInclusive',
-        );
-        final res = await req.close().timeout(const Duration(seconds: 30));
-        if (res.statusCode == HttpStatus.unauthorized ||
-            res.statusCode == HttpStatus.forbidden) {
-          await res.drain<void>();
-          if (!refreshed) {
-            refreshed = true;
-            await _refreshRemoteUrl();
-            continue;
-          }
-          throw const _AuthExpired();
+        final bytes =
+            await (() async {
+              final req = await _http!.getUrl(Uri.parse(_remoteUrl));
+              activeReq = req;
+              _activeRequests.add(req);
+              if (_closed) {
+                req.abort();
+                throw StateError('Closed');
+              }
+              _remoteHeaders.forEach((k, v) => req.headers.set(k, v));
+              req.headers.set(
+                HttpHeaders.rangeHeader,
+                'bytes=$startInclusive-$endInclusive',
+              );
+              final res = await req.close();
+              if (res.statusCode == HttpStatus.unauthorized ||
+                  res.statusCode == HttpStatus.forbidden) {
+                await res.drain<void>();
+                if (!refreshed) {
+                  shouldRefresh = true;
+                  return null;
+                }
+                throw const _AuthExpired();
+              }
+              final isFullSingleChunk =
+                  res.statusCode == HttpStatus.ok &&
+                  startInclusive == 0 &&
+                  endInclusive == download.size - 1;
+              if (res.statusCode == HttpStatus.ok && !isFullSingleChunk) {
+                try {
+                  final socket = await res.detachSocket();
+                  socket.destroy();
+                } catch (_) {}
+                throw const _RangeUnsupported();
+              }
+              if (res.statusCode != HttpStatus.partialContent &&
+                  !isFullSingleChunk) {
+                await res.drain<void>();
+                throw HttpException('Unexpected status ${res.statusCode}');
+              }
+              final builder = BytesBuilder(copy: false);
+              await for (final chunk in res) {
+                if (_closed) {
+                  throw StateError('Closed');
+                }
+                builder.add(chunk);
+              }
+              final result = builder.takeBytes();
+              if (result.length != expectedLen) {
+                throw HttpException(
+                  'Short range read: expected $expectedLen, got ${result.length}',
+                );
+              }
+              return result;
+            })().timeout(
+              _rangeTimeout,
+              onTimeout: () {
+                activeReq?.abort();
+                throw TimeoutException('Range read timed out', _rangeTimeout);
+              },
+            );
+        if (shouldRefresh) {
+          refreshed = true;
+          await _refreshRemoteUrl();
+          continue;
         }
-        final isFullSingleChunk =
-            res.statusCode == HttpStatus.ok &&
-            startInclusive == 0 &&
-            endInclusive == download.size - 1;
-        if (res.statusCode == HttpStatus.ok && !isFullSingleChunk) {
-          try {
-            final socket = await res.detachSocket();
-            socket.destroy();
-          } catch (_) {}
-          throw const _RangeUnsupported();
-        }
-        if (res.statusCode != HttpStatus.partialContent && !isFullSingleChunk) {
-          await res.drain<void>();
-          throw HttpException('Unexpected status ${res.statusCode}');
-        }
-        final builder = BytesBuilder(copy: false);
-        await for (final chunk in res) {
-          if (_closed) {
-            throw StateError('Closed');
-          }
-          builder.add(chunk);
-        }
-        final bytes = builder.takeBytes();
-        if (bytes.length != expectedLen) {
-          throw HttpException(
-            'Short range read: expected $expectedLen, got ${bytes.length}',
-          );
-        }
-        return bytes;
+        return bytes!;
       } on _RangeUnsupported {
         rethrow;
       } on _AuthExpired {
         rethrow;
       } catch (_) {
+        activeReq?.abort();
         attempt++;
         if (attempt >= 3 || _closed) {
           rethrow;
         }
         await Future<void>.delayed(Duration(milliseconds: 250 * attempt));
+      } finally {
+        if (activeReq != null) {
+          _activeRequests.remove(activeReq);
+        }
       }
     }
   }
 
   Future<void> _refreshRemoteUrl() async {
     if (_urlRefreshWaiter != null) {
-      final ok = await _urlRefreshWaiter!.future;
+      final ok = await _urlRefreshWaiter!.future.timeout(_rangeTimeout);
       if (!ok) throw const _AuthExpired();
       return;
     }
     final waiter = Completer<bool>();
     _urlRefreshWaiter = waiter;
     download.events.send((refreshUrl: true));
-    final ok = await waiter.future;
-    if (!ok) throw const _AuthExpired();
+    try {
+      final ok = await waiter.future.timeout(_rangeTimeout);
+      if (!ok) throw const _AuthExpired();
+    } on TimeoutException {
+      if (identical(_urlRefreshWaiter, waiter)) {
+        _urlRefreshWaiter = null;
+      }
+      rethrow;
+    }
   }
 
   Future<void> _forEachBounded<T>(
@@ -1027,7 +1083,7 @@ class _VideoServer {
           nextIdx++;
         }
         final serveEnd = min(end, runEnd);
-        _lookaheadTarget = max(_lookaheadTarget, nextIdx);
+        _lookaheadTarget = nextIdx;
         _wakePump();
         await response.addStream(File(download.output).openRead(pos, serveEnd));
         pos = serveEnd;

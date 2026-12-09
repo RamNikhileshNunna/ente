@@ -948,4 +948,246 @@ void main() {
     worker.kill(priority: Isolate.immediate);
     events.close();
   });
+
+  test("resets lookahead prefetch target after backward seek", () async {
+    final tmpDir = await Directory.systemTemp.createTemp(
+      "ente_prog_backward_lookahead_",
+    );
+    addTearDown(() => tmpDir.delete(recursive: true));
+
+    final ftyp = _box("ftyp", List.filled(16, 0x11));
+    final moovBox = _box("moov", [..._box("mvhd", List.filled(32, 0))]);
+    final mdatPayloadLen =
+        encryptionChunkSize * 9 + 16384 - ftyp.length - moovBox.length - 8;
+    final mdatBox = _box("mdat", List.filled(mdatPayloadLen, 0x22));
+    final plain = _concat([ftyp, moovBox, mdatBox]);
+    final enc = _encryptSecretStream(plain);
+
+    final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => origin.close(force: true));
+
+    final requestedChunks = <int>[];
+    final chunk1Seen = Completer<void>();
+    final chunk2Seen = Completer<void>();
+    final chunk9Seen = Completer<void>();
+    final chunk5Seen = Completer<void>();
+    final releaseChunk1 = Completer<void>();
+    final releaseChunk2 = Completer<void>();
+    final releaseChunk9 = Completer<void>();
+
+    origin.listen((req) async {
+      final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? "";
+      final m = RegExp(r"bytes=(\d+)-(\d+)").firstMatch(rangeHeader);
+      final res = req.response;
+      if (m == null) {
+        res.statusCode = HttpStatus.badRequest;
+        await res.close();
+        return;
+      }
+      final s = int.parse(m[1]!);
+      final e = int.parse(m[2]!);
+      final chunkIndex = s ~/ decryptionChunkSize;
+      if (e - s + 1 > 8) {
+        requestedChunks.add(chunkIndex);
+        if (chunkIndex == 1) {
+          if (!chunk1Seen.isCompleted) chunk1Seen.complete();
+          await releaseChunk1.future;
+        } else if (chunkIndex == 2) {
+          if (!chunk2Seen.isCompleted) chunk2Seen.complete();
+          await releaseChunk2.future;
+        } else if (chunkIndex == 9) {
+          if (!chunk9Seen.isCompleted) chunk9Seen.complete();
+          await releaseChunk9.future;
+        } else if (chunkIndex == 5 && !chunk5Seen.isCompleted) {
+          chunk5Seen.complete();
+        }
+      }
+      res.statusCode = HttpStatus.partialContent;
+      res.headers.set("Content-Range", "bytes $s-$e/${enc.ciphertext.length}");
+      res.contentLength = e - s + 1;
+      res.add(Uint8List.sublistView(enc.ciphertext, s, e + 1));
+      await res.close();
+    });
+
+    final events = ReceivePort();
+    final commands = Completer<SendPort>();
+    final source = Completer<String>();
+    final complete = Completer<void>();
+
+    events.listen((dynamic ev) {
+      if (ev is SendPort && !commands.isCompleted) {
+        commands.complete(ev);
+      } else if (ev
+              is ({String source, double? aspectRatio, int? durationMs}) &&
+          !source.isCompleted) {
+        source.complete(ev.source);
+      } else if (ev is ({bool complete}) &&
+          ev.complete &&
+          !complete.isCompleted) {
+        complete.complete();
+      } else if (ev is ({String error})) {
+        fail("Worker error: ${ev.error}");
+      }
+    });
+
+    final worker = await Isolate.spawn(runProgressiveVideoServer, (
+      events: events.sendPort,
+      encryptedPath: "${tmpDir.path}/none.enc",
+      resumablePath: "${tmpDir.path}/none.res",
+      resumableChunkSize: 40 * 1024 * 1024,
+      output: "${tmpDir.path}/out.mp4",
+      size: enc.ciphertext.length,
+      header: enc.header,
+      key: enc.key,
+      remoteUrl: "http://127.0.0.1:${origin.port}/video.enc",
+      remoteHeaders: const <String, String>{},
+      allowTailMoov: false,
+    ));
+
+    final streamUrl = await source.future;
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    // Hold both workers on chunks 1 & 2 initially so _seqCursor stops at 3.
+    await Future.wait([chunk1Seen.future, chunk2Seen.future]);
+
+    // Queue an urgent forward seek to chunk 8, then free Worker 1 (chunk 1)
+    // so Worker 1 fetches urgent chunk 8 (advancing _lookaheadTarget to 9)
+    // and blocks holding lookahead chunk 9 while Worker 2 stays on chunk 2.
+    final chunk8Start = 8 * encryptionChunkSize;
+    final read8Future = _httpGetRange(
+      client,
+      streamUrl,
+      chunk8Start,
+      chunk8Start + 63,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    releaseChunk1.complete();
+
+    final got8 = await read8Future;
+    expect(got8, Uint8List.sublistView(plain, chunk8Start, chunk8Start + 64));
+    await chunk9Seen.future;
+    expect(requestedChunks, isNot(contains(3)));
+    expect(requestedChunks, isNot(contains(5)));
+
+    // Seek backward to chunk 4, then release chunk 9. Resetting
+    // _lookaheadTarget to 5 ensures Worker 1 prefetches chunk 5 right after
+    // chunk 4 instead of falling back to sequential catch-up (chunk 3).
+    final chunk4Start = 4 * encryptionChunkSize;
+    final read4Future = _httpGetRange(
+      client,
+      streamUrl,
+      chunk4Start,
+      chunk4Start + 63,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    releaseChunk9.complete();
+
+    final got4 = await read4Future;
+    expect(got4, Uint8List.sublistView(plain, chunk4Start, chunk4Start + 64));
+    await chunk5Seen.future.timeout(const Duration(seconds: 5));
+    releaseChunk2.complete();
+    await complete.future;
+
+    final idx5 = requestedChunks.indexOf(5);
+    final idx3 = requestedChunks.indexOf(3);
+    expect(idx5, isNonNegative);
+    expect(idx3, isNonNegative);
+    expect(
+      idx5,
+      lessThan(idx3),
+      reason:
+          "Expected lookahead chunk 5 before sequential chunk 3, got $requestedChunks",
+    );
+
+    if (commands.isCompleted) {
+      (await commands.future).send(null);
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    worker.kill(priority: Isolate.immediate);
+    events.close();
+  });
+
+  test(
+    "aborts and times out when origin stalls after sending response headers",
+    () async {
+      final tmpDir = await Directory.systemTemp.createTemp(
+        "ente_prog_stall_timeout_",
+      );
+      addTearDown(() => tmpDir.delete(recursive: true));
+
+      final ftyp = _box("ftyp", List.filled(16, 0x11));
+      final moovBox = _box("moov", [..._box("mvhd", List.filled(32, 0))]);
+      final mdatBox = _box("mdat", List.filled(32768, 0x22));
+      final plain = _concat([ftyp, moovBox, mdatBox]);
+      final enc = _encryptSecretStream(plain);
+
+      final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => origin.close(force: true));
+      final stalledResponses = <HttpResponse>[];
+      addTearDown(() async {
+        for (final res in stalledResponses) {
+          try {
+            await res.close();
+          } catch (_) {}
+        }
+      });
+
+      origin.listen((req) async {
+        final res = req.response;
+        stalledResponses.add(res);
+        res.statusCode = HttpStatus.partialContent;
+        res.headers.set(
+          "Content-Range",
+          "bytes 0-${enc.ciphertext.length - 1}/${enc.ciphertext.length}",
+        );
+        res.contentLength = enc.ciphertext.length;
+        // Send headers + partial prefix then stall indefinitely before closing.
+        res.add(Uint8List.sublistView(enc.ciphertext, 0, 64));
+        await res.flush();
+      });
+
+      final events = ReceivePort();
+      final commands = Completer<SendPort>();
+      final errorEvent = Completer<String>();
+
+      events.listen((dynamic ev) {
+        if (ev is SendPort && !commands.isCompleted) {
+          commands.complete(ev);
+        } else if (ev is ({String error}) && !errorEvent.isCompleted) {
+          errorEvent.complete(ev.error);
+        } else if (ev
+            is ({String source, double? aspectRatio, int? durationMs})) {
+          fail("Expected stalled origin read to time out before source ready");
+        }
+      });
+
+      final worker = await Isolate.spawn(runProgressiveVideoServerWithTimeout, (
+        download: (
+          events: events.sendPort,
+          encryptedPath: "${tmpDir.path}/none.enc",
+          resumablePath: "${tmpDir.path}/none.res",
+          resumableChunkSize: 40 * 1024 * 1024,
+          output: "${tmpDir.path}/out.mp4",
+          size: enc.ciphertext.length,
+          header: enc.header,
+          key: enc.key,
+          remoteUrl: "http://127.0.0.1:${origin.port}/video.enc",
+          remoteHeaders: const <String, String>{},
+          allowTailMoov: false,
+        ),
+        rangeTimeout: const Duration(milliseconds: 120),
+      ));
+
+      final err = await errorEvent.future.timeout(const Duration(seconds: 5));
+      expect(err, "TimeoutException");
+
+      if (commands.isCompleted) {
+        (await commands.future).send(null);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      worker.kill(priority: Isolate.immediate);
+      events.close();
+    },
+  );
 }
