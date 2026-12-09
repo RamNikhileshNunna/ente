@@ -155,3 +155,31 @@ export const fetchFileLinkFile = async (accessToken: string) => {
         headers: { "X-Auth-Access-Token": accessToken },
     });
 };
+
+/** Resolve a reusable encrypted original URL without starting a full download. */
+export const resolveFileDownloadSource = async (
+    fileID: number,
+    signal?: AbortSignal,
+): Promise<{ url: string; headers: Record<string, string> }> => {
+    if (v3RetryAfter <= Date.now()) {
+        const response = await fetch(
+            await apiURL(`/files/download/v3/${fileID}`),
+            {
+                headers: await authenticatedRequestHeaders(),
+                ...(signal && { signal }),
+            },
+        );
+        if (response.status === 404) {
+            v3RetryAfter = Date.now() + V3_RETRY_DELAY_MS;
+        } else {
+            ensureOk(response);
+            const { url } = FileURLResponse.parse(await response.json());
+            return { url, headers: {} };
+        }
+    }
+    const token = await ensureAuthToken();
+    return {
+        url: await apiURL(`/files/download/${fileID}`, { token }),
+        headers: publicRequestHeaders(),
+    };
+};

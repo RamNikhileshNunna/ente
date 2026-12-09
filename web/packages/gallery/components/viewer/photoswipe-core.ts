@@ -795,7 +795,15 @@ export class FileViewerPhotoSwipe<
                 return;
             }
 
-            const { fileID, fileType, videoURL } = asItemData(e.content.data);
+            const { fileID, fileType, videoURL, onVideoError } = asItemData(
+                e.content.data,
+            );
+            if (onVideoError)
+                queryVideoElement(e.content.element)?.addEventListener(
+                    "error",
+                    onVideoError,
+                    { once: true },
+                );
 
             // Initial contentAppend can follow change, so wire controls here too.
             if (currSlideData().fileID == fileID) {
