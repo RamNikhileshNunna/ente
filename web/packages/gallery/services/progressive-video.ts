@@ -68,6 +68,7 @@ const receiveRange = (event: MessageEvent) => {
               url?: string;
               range?: string | null;
               method?: string;
+              probe?: boolean;
           }
         | null
         | undefined;
@@ -81,7 +82,9 @@ const receiveRange = (event: MessageEvent) => {
     const port = event.ports[0];
     const session = sessions.get(data.url);
     if (!session) {
-        port.postMessage({ type: "headers", status: 410 });
+        port.postMessage(
+            data.probe ? { type: "miss" } : { type: "headers", status: 410 },
+        );
         port.close();
         return;
     }
@@ -249,6 +252,15 @@ const rangedTransport = (file: EnteFile) => {
     };
 };
 
+export const videoMimeType = (extension: string) => {
+    if (extension !== "mov" || typeof document === "undefined")
+        return "video/mp4";
+    const probe = document.createElement("video");
+    if (!probe.canPlayType("video/quicktime") && probe.canPlayType("video/mp4"))
+        return "video/mp4";
+    return "video/quicktime";
+};
+
 /** Caller gates this to authenticated internal users; public links keep full downloads. */
 export const openProgressiveVideo = async (
     file: EnteFile,
@@ -289,7 +301,7 @@ export const openProgressiveVideo = async (
     ).href;
     const session: VideoSession = {
         reader,
-        mime: extension === "mov" ? "video/quicktime" : "video/mp4",
+        mime: videoMimeType(extension),
         ports: new Set(),
     };
     if (!listening) {
