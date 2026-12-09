@@ -1,6 +1,7 @@
 import { expose } from "comlink";
 import { logUnhandledErrorsAndRejectionsInWorker } from "ente-base/log-web";
 import * as libsodium from "./libsodium";
+import { decryptFileChunk } from "./random-access";
 
 // Keep these as direct proxies; crypto logic belongs in libsodium.ts.
 export class CryptoWorker {
@@ -25,6 +26,7 @@ export class CryptoWorker {
     decryptStreamBytes = libsodium.decryptStreamBytes;
     initChunkDecryption = libsodium.initChunkDecryption;
     decryptStreamChunk = libsodium.decryptStreamChunk;
+    decryptFileChunk = decryptFileChunk;
     chunkHashInit = libsodium.chunkHashInit;
     chunkHashUpdate = libsodium.chunkHashUpdate;
     chunkHashFinal = libsodium.chunkHashFinal;
