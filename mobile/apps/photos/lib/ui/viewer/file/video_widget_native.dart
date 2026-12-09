@@ -703,10 +703,6 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
         _progressive?.url != _loadedProgressiveUrl) {
       return;
     }
-    if (_loadedProgressiveUrl != null &&
-        _progressive?.url != _loadedProgressiveUrl) {
-      return;
-    }
     var info = _controller?.videoInfo;
     if (_isProgressiveSource &&
         (aspectRatio == null || duration == null || duration == "0:00") &&
@@ -835,6 +831,10 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
       return;
     }
     _isPlaybackReady.value = false;
+    if (stream.url != null) {
+      aspectRatio = null;
+      duration = null;
+    }
     await _disposeProgressive();
     if (!isCurrent()) {
       return;
@@ -986,6 +986,11 @@ class _VideoWidgetNativeState extends State<VideoWidgetNative>
 
   Future<void> _setAspectRatioFromVideoProps() async {
     if (_isProgressiveSource) {
+      // Clear metadata inherited from an earlier source (e.g. preview) before
+      // applying progressive fallbacks, so missing dimensions leave null for
+      // _onPlaybackReady's native videoInfo probe.
+      aspectRatio = null;
+      duration = null;
       final moovAspect = _progressive?.aspectRatio;
       if (moovAspect != null && moovAspect > 0) {
         aspectRatio = moovAspect;
