@@ -1,5 +1,6 @@
 import { ComlinkWorker } from "ente-base/worker/comlink-worker";
 import { inWorker } from "../env";
+import { decryptFileChunk as decryptRandomAccessChunk } from "./random-access";
 // Main-thread callers must use this module.
 // Call libsodium directly only from a worker.
 import * as libsodium from "./libsodium";
@@ -170,3 +171,10 @@ export const deriveInteractiveKey = (
     inWorker()
         ? libsodium.deriveInteractiveKey(passphrase)
         : sharedWorker().then((w) => w.deriveInteractiveKey(passphrase));
+
+export const decryptFileChunk = (
+    ...args: Parameters<typeof decryptRandomAccessChunk>
+): ReturnType<typeof decryptRandomAccessChunk> =>
+    inWorker()
+        ? decryptRandomAccessChunk(...args)
+        : sharedWorker().then((worker) => worker.decryptFileChunk(...args));

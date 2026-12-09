@@ -2,6 +2,7 @@ import type { PublicAlbumsCredentials } from "ente-base/http";
 import log from "ente-base/log";
 import type { RenderableSourceURLs } from "ente-gallery/services/download-core";
 import type { RawExifTags } from "ente-gallery/services/exif";
+import type { ProgressiveVideoSource } from "ente-gallery/services/progressive-video-core";
 import type { EnteFile } from "ente-media/file";
 import type { ParsedMetadata } from "ente-media/file-metadata";
 import { FileType } from "ente-media/file-type";
@@ -21,6 +22,7 @@ export type ItemData = PhotoSwipeSlideData & {
     imageURL?: string;
     originalImageBlob?: Blob;
     videoURL?: string;
+    onVideoError?: () => void;
     videoPlaylistURL?: string;
     mediaControllerID?: string;
     isContentLoading?: boolean;
@@ -50,6 +52,10 @@ interface FileViewerDataSourceDownloadManager {
     readonly publicAlbumsCredentials: PublicAlbumsCredentials | undefined;
     renderableThumbnailURL: (file: EnteFile) => Promise<string | undefined>;
     renderableSourceURLs: (file: EnteFile) => Promise<RenderableSourceURLs>;
+    progressiveVideoSource?: (
+        file: EnteFile,
+        signal: AbortSignal,
+    ) => Promise<ProgressiveVideoSource | undefined>;
 }
 
 export interface FileViewerDataSourceDeps {
@@ -87,6 +93,11 @@ export interface FileViewerDataSource {
 class FileViewerDataSourceState {
     // Other viewer code assumes at most one active PhotoSwipe instance.
     viewerCount = 0;
+    requests = new Map<number, symbol>();
+    progressive = new Map<
+        number,
+        { abort: AbortController; source?: ProgressiveVideoSource }
+    >();
     needsReset = false;
     itemDataByFileID = new Map<number, ItemData>();
     itemDataValidTillByFileID = new Map<number, Date>();
@@ -104,6 +115,10 @@ export const createFileViewerDataSource = ({
     let _state = new FileViewerDataSourceState();
 
     const resetState = () => {
+        for (const { abort, source } of _state.progressive.values()) {
+            abort.abort();
+            source?.dispose();
+        }
         _state = new FileViewerDataSourceState();
     };
 
@@ -124,6 +139,10 @@ export const createFileViewerDataSource = ({
 
     const fileViewerDidClose = () => {
         _state.viewerCount--;
+        if (_state.viewerCount === 0) {
+            for (const id of _state.progressive.keys())
+                forgetItemDataForFileID(id);
+        }
         if (_state.needsReset && _state.viewerCount == 0) {
             resetState();
         } else {
@@ -159,6 +178,11 @@ export const createFileViewerDataSource = ({
     };
 
     const forgetItemDataForFileID = (fileID: number) => {
+        const progressive = _state.progressive.get(fileID);
+        progressive?.abort.abort();
+        progressive?.source?.dispose();
+        _state.progressive.delete(fileID);
+        _state.requests.delete(fileID);
         _state.itemDataByFileID.delete(fileID);
         _state.itemDataValidTillByFileID.delete(fileID);
     };
@@ -188,8 +212,14 @@ export const createFileViewerDataSource = ({
     ) => {
         const fileID = file.id;
         const fileType = file.metadata.fileType;
+        const state = _state;
+        const request = Symbol();
+        state.requests.set(fileID, request);
+        const isCurrent = () =>
+            _state === state && state.requests.get(fileID) === request;
 
         const update = (itemData: Partial<ItemData>, validTill?: Date) => {
+            if (!isCurrent()) return;
             const alt = file.pubMagicMetadata?.data.caption;
 
             _state.itemDataByFileID.set(file.id, {
@@ -209,6 +239,7 @@ export const createFileViewerDataSource = ({
         const updateVideo = (
             videoURL: string | undefined,
             hlsPlaylistData: HLSPlaylistDataForFile,
+            extra: Partial<ItemData> = {},
         ) => {
             const videoURLD = videoURL ? { videoURL } : {};
             if (typeof hlsPlaylistData == "object") {
@@ -218,7 +249,7 @@ export const createFileViewerDataSource = ({
                     height,
                 } = hlsPlaylistData;
                 update(
-                    { ...videoURLD, videoPlaylistURL, width, height },
+                    { ...videoURLD, ...extra, videoPlaylistURL, width, height },
                     createHLSPlaylistItemDataValidity(),
                 );
             } else {
@@ -226,6 +257,7 @@ export const createFileViewerDataSource = ({
                 update({
                     ...videoURLD,
                     isTransient: hlsPlaylistData != "skip",
+                    ...extra,
                 });
             }
         };
@@ -275,6 +307,72 @@ export const createFileViewerDataSource = ({
                 }
             }
 
+            if (!isCurrent()) return;
+            if (
+                fileType === FileType.video &&
+                downloadManager.progressiveVideoSource
+            ) {
+                const pending = {
+                    abort: new AbortController(),
+                    source: undefined as ProgressiveVideoSource | undefined,
+                };
+                state.progressive.set(fileID, pending);
+                try {
+                    const progressive =
+                        await downloadManager.progressiveVideoSource(
+                            file,
+                            pending.abort.signal,
+                        );
+                    if (!isCurrent()) {
+                        progressive?.dispose();
+                        return;
+                    }
+                    if (progressive) {
+                        pending.source = progressive;
+                        let fallingBack = false;
+                        const fallback = () => {
+                            if (!isCurrent() || fallingBack) return;
+                            fallingBack = true;
+                            progressive.dispose();
+                            // Keep the entry until viewer close so it is invalidated.
+                            update({ isContentLoading: true });
+                            void downloadManager
+                                .renderableSourceURLs(file)
+                                .then((source) => {
+                                    if (source.type === "video")
+                                        updateVideo(
+                                            source.videoURL,
+                                            hlsPlaylistData,
+                                        );
+                                })
+                                .catch((error: unknown) => {
+                                    if (isCurrent()) {
+                                        log.error(
+                                            "Progressive video fallback failed",
+                                            error,
+                                        );
+                                        markFailed();
+                                    }
+                                });
+                        };
+                        void progressive.failure.catch(fallback);
+                        updateVideo(progressive.url, hlsPlaylistData, {
+                            onVideoError: fallback,
+                            isTransient: true,
+                        });
+                        return;
+                    }
+                    state.progressive.delete(fileID);
+                } catch (error) {
+                    if (!isCurrent()) return;
+                    state.progressive.delete(fileID);
+                    log.info(
+                        "Progressive playback unavailable; downloading original",
+                        error,
+                    );
+                }
+            }
+            if (!isCurrent()) return;
             const sourceURLs = await downloadManager.renderableSourceURLs(file);
 
             switch (sourceURLs.type) {

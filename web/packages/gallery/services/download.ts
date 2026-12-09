@@ -1,3 +1,5 @@
+import { appName, isDesktop } from "ente-base/app";
+import { isDevBuild } from "ente-base/env";
 import {
     fetchFile,
     fetchPublicCollectionFile,
@@ -12,6 +14,7 @@ import {
 import { customAPIOrigin } from "ente-base/origins";
 import type { PublicMemoryCredentials } from "ente-base/public-memory";
 import type { EnteFile } from "ente-media/file";
+import { settingsSnapshot } from "ente-new/photos/services/settings";
 import { playableVideoURL, renderableImageBlob } from "./convert";
 import {
     createDownloadManager,
@@ -19,6 +22,7 @@ import {
     type FileDownloadOpts,
     type RenderableSourceURLs,
 } from "./download-core";
+import { openProgressiveVideo } from "./progressive-video";
 import { hlsPlaylistDataForFile, type HLSPlaylistDataForFile } from "./video";
 
 export { isNetworkDownloadError };
@@ -82,6 +86,18 @@ class DownloadManager {
 
     renderableSourceURLs(file: EnteFile): Promise<RenderableSourceURLs> {
         return this.core.renderableSourceURLs(file);
+    }
+
+    progressiveVideoSource(file: EnteFile, signal?: AbortSignal) {
+        if (
+            appName !== "photos" ||
+            isDesktop ||
+            this.publicAlbumsCredentials ||
+            this.publicMemoryCredentials ||
+            !(settingsSnapshot().isInternalUser || isDevBuild)
+        )
+            return Promise.resolve(undefined);
+        return openProgressiveVideo(file, signal);
     }
 
     fileBlob(file: EnteFile, opts?: FileDownloadOpts) {
