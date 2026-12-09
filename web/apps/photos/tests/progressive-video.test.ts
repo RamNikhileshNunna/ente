@@ -6,10 +6,14 @@ import {
 } from "ente-base/crypto/libsodium";
 import { decryptFileChunk } from "ente-base/crypto/random-access";
 import { streamEncryptionChunkSize as chunkSize } from "ente-base/crypto/types";
+import { videoMimeType } from "ente-gallery/services/progressive-video";
 import {
     parseVideoRange,
     ProgressiveVideoReader,
 } from "ente-gallery/services/progressive-video-core";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import vm from "node:vm";
 import { describe, expect, test, vi } from "vitest";
 
 const box = (type: string, payload: Uint8Array<ArrayBuffer>) => {
@@ -290,4 +294,127 @@ describe("video HTTP ranges", () => {
     ])("rejects %s", (header) =>
         expect(parseVideoRange(header, 100)).toBeUndefined(),
     );
+});
+
+describe("cross-browser progressive video support", () => {
+    test("falls back from video/quicktime to video/mp4 when quicktime is unplayable", () => {
+        expect(videoMimeType("mp4")).toBe("video/mp4");
+        expect(videoMimeType("m4v")).toBe("video/mp4");
+        const stubDoc = (qt: string, mp4: string) =>
+            vi.stubGlobal("document", {
+                createElement: () => ({
+                    canPlayType: (mime: string) =>
+                        mime === "video/quicktime" ? qt : mp4,
+                }),
+            });
+        try {
+            stubDoc("", "maybe");
+            expect(videoMimeType("mov")).toBe("video/mp4");
+            stubDoc("maybe", "probably");
+            expect(videoMimeType("mov")).toBe("video/quicktime");
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    test("service worker probes controlled windows when clientId is omitted (WebKit)", async () => {
+        const swSource = await readFile(
+            resolve(import.meta.dirname, "../public/progressive-video-sw.js"),
+            "utf8",
+        );
+        const listeners = new Map<string, (e: unknown) => void>();
+        const ownerURL = "https://photos.test/__ente_video__/abc/original.mp4";
+        const makeClient = (id: string, owns: boolean) => ({
+            id,
+            type: "window",
+            postMessage: (
+                msg: { type: string; url: string; probe?: boolean },
+                ports: MessagePort[],
+            ) => {
+                const port = ports[0]!;
+                if (!owns || msg.url !== ownerURL) {
+                    port.postMessage(
+                        msg.probe
+                            ? { type: "miss" }
+                            : { type: "headers", status: 410 },
+                    );
+                    port.close();
+                    return;
+                }
+                const payload = new Uint8Array([1, 2, 3, 4]);
+                port.postMessage({
+                    type: "headers",
+                    status: 206,
+                    headers: {
+                        "Content-Type": "video/mp4",
+                        "Content-Length": "4",
+                        "Content-Range": "bytes 0-3/10",
+                    },
+                });
+                let sent = false;
+                port.onmessage = ({ data }: MessageEvent<{ type: string }>) => {
+                    if (data.type === "pull") {
+                        if (!sent) {
+                            sent = true;
+                            port.postMessage({
+                                type: "chunk",
+                                bytes: payload.buffer,
+                            });
+                        } else {
+                            port.postMessage({ type: "end" });
+                            port.close();
+                        }
+                    }
+                };
+            },
+        });
+        const windows = [makeClient("other", false), makeClient("owner", true)];
+        const scope = {
+            location: { origin: "https://photos.test" },
+            addEventListener: (name: string, fn: (e: unknown) => void) =>
+                listeners.set(name, fn),
+            skipWaiting: () => Promise.resolve(),
+            clients: {
+                claim: () => Promise.resolve(),
+                get: (id: string) =>
+                    Promise.resolve(windows.find((w) => w.id === id)),
+                matchAll: () => Promise.resolve(windows),
+            },
+        };
+        vm.runInNewContext(swSource, {
+            self: scope,
+            URL,
+            MessageChannel,
+            Response,
+            ReadableStream,
+            Uint8Array,
+            Promise,
+            Set,
+            setTimeout,
+            clearTimeout,
+        });
+        const fetchHandler = listeners.get("fetch")!;
+        const invoke = async (url: string, clientId: string) => {
+            let responded: Promise<Response> | undefined;
+            fetchHandler({
+                clientId,
+                request: new Request(url, { headers: { Range: "bytes=0-3" } }),
+                waitUntil: () => undefined,
+                respondWith: (p: Promise<Response>) => {
+                    responded = p;
+                },
+            });
+            return responded!;
+        };
+        const hit = await invoke(ownerURL, "");
+        expect(hit.status).toBe(206);
+        expect(new Uint8Array(await hit.arrayBuffer())).toEqual(
+            new Uint8Array([1, 2, 3, 4]),
+        );
+        const miss = await invoke(
+            "https://photos.test/__ente_video__/unknown/original.mp4",
+            "",
+        );
+        expect(miss.status).toBe(410);
+    });
 });
