@@ -42,11 +42,15 @@ class MLModelDownloadService {
         (onlyIndexingModels || _areNonIndexingModelsDownloaded);
   }
 
-  Future<bool> canLoadClipTextModel() async {
-    if (await rust_ml.isClipTextDownloaded(
+  Future<bool> isClipTextModelReadyLocally() async {
+    return rust_ml.isClipTextDownloaded(
       assetsDir: await getAssetsDirectory(),
       includeVocab: true,
-    )) {
+    );
+  }
+
+  Future<bool> canLoadClipTextModel() async {
+    if (await isClipTextModelReadyLocally()) {
       return true;
     }
     return isLocalGalleryMode || await canUseHighBandwidth();

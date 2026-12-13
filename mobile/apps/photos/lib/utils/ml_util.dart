@@ -3,6 +3,7 @@ import "dart:math" as math show min;
 
 import "package:dio/dio.dart";
 import "package:ente_pure_utils/ente_pure_utils.dart";
+import "package:flutter/foundation.dart" show ValueNotifier;
 import "package:flutter/services.dart" show PlatformException;
 import "package:logging/logging.dart";
 import "package:photos/core/event_bus.dart";
@@ -47,9 +48,44 @@ enum MLMode { enteGallery, localGallery }
 class IndexStatus {
   final int indexedItems, pendingItems;
   final bool? hasWifiEnabled;
+  final int clipVectorCount;
+  final int faceIndexedCount;
+  final int cloudAvailableCount;
 
-  IndexStatus(this.indexedItems, this.pendingItems, [this.hasWifiEnabled]);
+  IndexStatus(
+    this.indexedItems,
+    this.pendingItems, [
+    this.hasWifiEnabled,
+    this.clipVectorCount = 0,
+    this.faceIndexedCount = 0,
+    this.cloudAvailableCount = 0,
+  ]);
 }
+
+class CloudVectorSyncProgress {
+  final bool isSyncing;
+  final String stage;
+  final int checkedFiles;
+  final int totalFiles;
+  final int hydratedClips;
+  final int hydratedFaces;
+  final String? lastFileName;
+  final DateTime? lastUpdatedAt;
+
+  const CloudVectorSyncProgress({
+    this.isSyncing = false,
+    this.stage = "idle",
+    this.checkedFiles = 0,
+    this.totalFiles = 0,
+    this.hydratedClips = 0,
+    this.hydratedFaces = 0,
+    this.lastFileName,
+    this.lastUpdatedAt,
+  });
+}
+
+final ValueNotifier<CloudVectorSyncProgress> cloudVectorSyncProgress =
+    ValueNotifier<CloudVectorSyncProgress>(const CloudVectorSyncProgress());
 
 class FileMLInstruction {
   final EnteFile file;
@@ -160,11 +196,27 @@ Future<IndexStatus> getIndexStatus() async {
         }
       }
     }
+    final int clipVectorCount = localGallery
+        ? await mlDataDB.getClipVectorizableFileCount()
+        : (await mlDataDB.clipIndexedFileWithVersion()).entries
+              .where((entry) => entry.value >= clipMlVersion)
+              .length;
+    final int faceIndexedCount = (await mlDataDB.faceIndexedFileIds()).length;
+    final int cloudAvailableCount = localGallery
+        ? 0
+        : (await mlDataDB.getFileIDsWithFDData(type: DataType.mlData)).length;
     final hasWifiEnabled = await canUseHighBandwidth();
     _logger.info(
-      "IndexStatus: $indexed indexed of $total total (localGallery: $localGallery, petActive: $petActive, hasWifiEnabled: $hasWifiEnabled)",
+      "IndexStatus: $indexed indexed of $total total (clip: $clipVectorCount, faces: $faceIndexedCount, cloud: $cloudAvailableCount, localGallery: $localGallery, petActive: $petActive, hasWifiEnabled: $hasWifiEnabled)",
     );
-    return IndexStatus(indexed, total - indexed, hasWifiEnabled);
+    return IndexStatus(
+      indexed,
+      total - indexed,
+      hasWifiEnabled,
+      clipVectorCount,
+      faceIndexedCount,
+      cloudAvailableCount,
+    );
   } catch (e, s) {
     _logger.severe('Error getting ML status', e, s);
     rethrow;
@@ -427,36 +479,78 @@ Stream<List<FileMLInstruction>> fetchEmbeddingsAndInstructions(
   );
   List<FileMLInstruction> batchToYield = [];
 
-  for (final chunk in chunks) {
-    if (control?.stopRequested ?? false) return;
-    if (!localSettings.remoteFetchEnabled) {
-      _logger.warning("remoteFetchEnabled is false, skiping embedding fetch");
-      final batches = chunk.chunks(yieldSize);
-      for (final batch in batches) {
-        if (control?.stopRequested ?? false) return;
-        yield batch;
+  int checkedFiles = 0;
+  int hydratedClips = 0;
+  int hydratedFaces = 0;
+  cloudVectorSyncProgress.value = CloudVectorSyncProgress(
+    isSyncing: filesToIndex.isNotEmpty,
+    stage: filesToIndex.isEmpty ? "done" : "syncing_chunks",
+    checkedFiles: 0,
+    totalFiles: filesToIndex.length,
+    hydratedClips: 0,
+    hydratedFaces: 0,
+    lastUpdatedAt: DateTime.now(),
+  );
+
+  try {
+    for (final chunk in chunks) {
+      if (control?.stopRequested ?? false) return;
+      if (!localSettings.remoteFetchEnabled) {
+        _logger.warning("remoteFetchEnabled is false, skiping embedding fetch");
+        final batches = chunk.chunks(yieldSize);
+        for (final batch in batches) {
+          if (control?.stopRequested ?? false) return;
+          yield batch;
+        }
+        continue;
       }
-      continue;
-    }
-    final pendingInstructions = await hydrateRemoteMLDataForInstructions(
-      chunk,
-      mlDataDB: mlDataDB,
-    );
-    if (control?.stopRequested ?? false) return;
-    for (final instruction in pendingInstructions) {
-      if (instruction.pendingML) {
-        batchToYield.add(instruction);
-        if (batchToYield.length == yieldSize) {
-          _logger.info("queueing indexing for  $yieldSize");
-          yield batchToYield;
-          batchToYield = [];
+      final facePendingBefore = chunk.where((i) => i.shouldRunFaces).length;
+      final clipPendingBefore = chunk.where((i) => i.shouldRunClip).length;
+      final pendingInstructions = await hydrateRemoteMLDataForInstructions(
+        chunk,
+        mlDataDB: mlDataDB,
+      );
+      checkedFiles += chunk.length;
+      hydratedFaces +=
+          facePendingBefore - chunk.where((i) => i.shouldRunFaces).length;
+      hydratedClips +=
+          clipPendingBefore - chunk.where((i) => i.shouldRunClip).length;
+      cloudVectorSyncProgress.value = CloudVectorSyncProgress(
+        isSyncing: true,
+        stage: "syncing_chunks",
+        checkedFiles: checkedFiles,
+        totalFiles: filesToIndex.length,
+        hydratedClips: hydratedClips,
+        hydratedFaces: hydratedFaces,
+        lastFileName: chunk.isNotEmpty ? chunk.last.file.displayName : null,
+        lastUpdatedAt: DateTime.now(),
+      );
+      if (control?.stopRequested ?? false) return;
+      for (final instruction in pendingInstructions) {
+        if (instruction.pendingML) {
+          batchToYield.add(instruction);
+          if (batchToYield.length == yieldSize) {
+            _logger.info("queueing indexing for  $yieldSize");
+            yield batchToYield;
+            batchToYield = [];
+          }
         }
       }
     }
-  }
-  if (batchToYield.isNotEmpty && !(control?.stopRequested ?? false)) {
-    _logger.info("queueing indexing for  ${batchToYield.length}");
-    yield batchToYield;
+    if (batchToYield.isNotEmpty && !(control?.stopRequested ?? false)) {
+      _logger.info("queueing indexing for  ${batchToYield.length}");
+      yield batchToYield;
+    }
+  } finally {
+    cloudVectorSyncProgress.value = CloudVectorSyncProgress(
+      isSyncing: false,
+      stage: "done",
+      checkedFiles: checkedFiles,
+      totalFiles: filesToIndex.length,
+      hydratedClips: hydratedClips,
+      hydratedFaces: hydratedFaces,
+      lastUpdatedAt: DateTime.now(),
+    );
   }
 }
 
@@ -485,27 +579,60 @@ Future<RemoteMLHydrationSummary> hydrateOwnedRemoteMLData({
   int hydratedFaces = 0;
   int hydratedClips = 0;
   int remainingLocalMl = 0;
-  for (
-    int start = 0;
-    start < ownedCandidates.length;
-    start += embeddingFetchLimit
-  ) {
-    if (control?.stopRequested ?? false) {
-      break;
+  int checkedFiles = 0;
+  cloudVectorSyncProgress.value = CloudVectorSyncProgress(
+    isSyncing: true,
+    stage: "fetching_owned",
+    checkedFiles: 0,
+    totalFiles: ownedCandidates.length,
+    hydratedClips: 0,
+    hydratedFaces: 0,
+    lastUpdatedAt: DateTime.now(),
+  );
+  try {
+    for (
+      int start = 0;
+      start < ownedCandidates.length;
+      start += embeddingFetchLimit
+    ) {
+      if (control?.stopRequested ?? false) {
+        break;
+      }
+      final end = math.min(start + embeddingFetchLimit, ownedCandidates.length);
+      final chunk = ownedCandidates.sublist(start, end);
+      final facePendingBefore = chunk.where((i) => i.shouldRunFaces).length;
+      final clipPendingBefore = chunk.where((i) => i.shouldRunClip).length;
+      final pendingAfterHydration = await hydrateRemoteMLDataForInstructions(
+        chunk,
+        mlDataDB: mlDataDB,
+      );
+      checkedFiles = end;
+      hydratedFaces +=
+          facePendingBefore - chunk.where((i) => i.shouldRunFaces).length;
+      hydratedClips +=
+          clipPendingBefore - chunk.where((i) => i.shouldRunClip).length;
+      remainingLocalMl += pendingAfterHydration.length;
+      cloudVectorSyncProgress.value = CloudVectorSyncProgress(
+        isSyncing: true,
+        stage: "fetching_owned",
+        checkedFiles: checkedFiles,
+        totalFiles: ownedCandidates.length,
+        hydratedClips: hydratedClips,
+        hydratedFaces: hydratedFaces,
+        lastFileName: chunk.isNotEmpty ? chunk.last.file.displayName : null,
+        lastUpdatedAt: DateTime.now(),
+      );
     }
-    final end = math.min(start + embeddingFetchLimit, ownedCandidates.length);
-    final chunk = ownedCandidates.sublist(start, end);
-    final facePendingBefore = chunk.where((i) => i.shouldRunFaces).length;
-    final clipPendingBefore = chunk.where((i) => i.shouldRunClip).length;
-    final pendingAfterHydration = await hydrateRemoteMLDataForInstructions(
-      chunk,
-      mlDataDB: mlDataDB,
+  } finally {
+    cloudVectorSyncProgress.value = CloudVectorSyncProgress(
+      isSyncing: false,
+      stage: "done",
+      checkedFiles: checkedFiles,
+      totalFiles: ownedCandidates.length,
+      hydratedClips: hydratedClips,
+      hydratedFaces: hydratedFaces,
+      lastUpdatedAt: DateTime.now(),
     );
-    hydratedFaces +=
-        facePendingBefore - chunk.where((i) => i.shouldRunFaces).length;
-    hydratedClips +=
-        clipPendingBefore - chunk.where((i) => i.shouldRunClip).length;
-    remainingLocalMl += pendingAfterHydration.length;
   }
 
   return RemoteMLHydrationSummary(

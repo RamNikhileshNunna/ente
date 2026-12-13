@@ -417,20 +417,43 @@ class MLStatusWidget extends StatefulWidget {
 class MLStatusWidgetState extends State<MLStatusWidget> {
   Timer? _timer;
   bool _isDeviceHealthy = computeController.isDeviceHealthy;
+  bool _isTriggeringCloudSync = false;
 
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 10), (timer) {
+    _timer = Timer.periodic(const Duration(seconds: 2), (timer) {
       MLService.instance.triggerML();
       _isDeviceHealthy = computeController.isDeviceHealthy;
-      setState(() {});
+      if (mounted) {
+        setState(() {});
+      }
     });
   }
 
-  Future<IndexStatus> _getIndexStatus() async {
-    final status = await getIndexStatus();
-    return status;
+  Future<(IndexStatus, bool)> _getDetailedStatus() async {
+    final results = await Future.wait([
+      getIndexStatus(),
+      MLModelDownloadService.instance.isClipTextModelReadyLocally(),
+    ]);
+    return (results[0] as IndexStatus, results[1] as bool);
+  }
+
+  Future<void> _syncFromCloudNow() async {
+    if (_isTriggeringCloudSync) return;
+    setState(() {
+      _isTriggeringCloudSync = true;
+    });
+    try {
+      await fileDataService.syncFDStatus();
+      await MLService.instance.runAllML(force: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isTriggeringCloudSync = false;
+        });
+      }
+    }
   }
 
   @override
@@ -458,69 +481,204 @@ class MLStatusWidgetState extends State<MLStatusWidget> {
           ),
         ),
         const SizedBox(height: 8),
-        FutureBuilder(
-          future: _getIndexStatus(),
+        FutureBuilder<(IndexStatus, bool)>(
+          future: _getDetailedStatus(),
           builder: (context, snapshot) {
             if (snapshot.hasData) {
-              final int indexedFiles = snapshot.data!.indexedItems;
-              final int pendingFiles = snapshot.data!.pendingItems;
+              final status = snapshot.data!.$1;
+              final isClipTextReady = snapshot.data!.$2;
+              final int indexedFiles = status.indexedItems;
+              final int pendingFiles = status.pendingItems;
               final int total = indexedFiles + pendingFiles;
-              final bool hasWifi = snapshot.data!.hasWifiEnabled!;
+              final bool hasWifi = status.hasWifiEnabled ?? true;
 
-              if (!_isDeviceHealthy && pendingFiles > 0) {
-                return Text(
-                  context.strings.indexingPausedStatusDescription,
-                  style: TextStyles.mini.copyWith(color: colors.textLight),
-                );
-              }
+              return ValueListenableBuilder<CloudVectorSyncProgress>(
+                valueListenable: cloudVectorSyncProgress,
+                builder: (context, syncProgress, _) {
+                  final double overallRatio = total > 0
+                      ? (indexedFiles / total).clamp(0.0, 1.0)
+                      : 1.0;
+                  final double activeSyncRatio =
+                      syncProgress.isSyncing && syncProgress.totalFiles > 0
+                      ? (syncProgress.checkedFiles / syncProgress.totalFiles)
+                            .clamp(0.0, 1.0)
+                      : overallRatio;
+                  final String syncHeadline = syncProgress.isSyncing
+                      ? (syncProgress.totalFiles > 0
+                            ? 'Syncing from cloud (${syncProgress.checkedFiles}/${syncProgress.totalFiles})'
+                            : 'Checking cloud vectors...')
+                      : (pendingFiles == 0
+                            ? 'All cloud vectors synced'
+                            : (!hasWifi
+                                  ? 'Waiting for Wi-Fi to sync'
+                                  : 'Cloud sync ready'));
 
-              return Column(
-                children: [
-                  MenuComponent(
-                    key: ValueKey("pending_items_$pendingFiles"),
-                    title: context.strings.processed,
-                    leading: const HugeIcon(
-                      icon: HugeIcons.strokeRoundedClock01,
-                      size: IconSizes.small,
-                    ),
-                    trailing: Text(
-                      total < 1
-                          ? 'NA'
-                          : pendingFiles == 0
-                          ? '100%'
-                          : '${(indexedFiles * 100.0 / total * 1.0).toStringAsFixed(2)}%',
-                      style: TextStyles.mini.copyWith(color: colors.textLight),
-                    ),
-                  ),
-                  if (MLService.instance.showClusteringIsHappening)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: MenuComponent(
-                        title: context.strings.clusteringProgress,
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      MenuComponent(
+                        key: ValueKey("pending_items_$pendingFiles"),
+                        title: context.strings.processed,
                         leading: const HugeIcon(
-                          icon: HugeIcons.strokeRoundedSparkles,
+                          icon: HugeIcons.strokeRoundedClock01,
                           size: IconSizes.small,
                         ),
                         trailing: Text(
-                          context.strings.currentlyRunning,
+                          total < 1
+                              ? 'NA'
+                              : pendingFiles == 0
+                              ? '100% ($indexedFiles/$total)'
+                              : '${(indexedFiles * 100.0 / total).toStringAsFixed(2)}% ($indexedFiles/$total)',
                           style: TextStyles.mini.copyWith(
                             color: colors.textLight,
                           ),
                         ),
                       ),
-                    )
-                  else if (!hasWifi && pendingFiles > 0)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: MenuComponent(
-                        title: context.strings.waitingForWifi,
-                        leading: const HugeIcon(
-                          icon: HugeIcons.strokeRoundedWifi02,
-                          size: IconSizes.small,
+                      const SizedBox(height: 8),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: colors.fillLight,
+                          borderRadius: BorderRadius.circular(Radii.button),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(Spacing.md),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      syncHeadline,
+                                      style: TextStyles.bodyBold.copyWith(
+                                        color: colors.textBase,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    total > 0
+                                        ? '${(overallRatio * 100).toStringAsFixed(1)}%'
+                                        : '0%',
+                                    style: TextStyles.mini.copyWith(
+                                      color: colors.textLight,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              LinearProgressIndicator(value: activeSyncRatio),
+                              const SizedBox(height: 10),
+                              if (syncProgress.isSyncing ||
+                                  syncProgress.hydratedClips > 0 ||
+                                  syncProgress.hydratedFaces > 0) ...[
+                                _TelemetryLine(
+                                  label: 'Current run pulled',
+                                  value:
+                                      '+${syncProgress.hydratedClips} search · +${syncProgress.hydratedFaces} faces',
+                                ),
+                                if (syncProgress.lastFileName != null &&
+                                    syncProgress.isSyncing) ...[
+                                  const SizedBox(height: 4),
+                                  _TelemetryLine(
+                                    label: 'Checking batch',
+                                    value: syncProgress.lastFileName!,
+                                  ),
+                                ],
+                                const SizedBox(height: 4),
+                              ],
+                              _TelemetryLine(
+                                label: 'Searchable photos (Gemma 2 v2)',
+                                value: '${status.clipVectorCount}',
+                              ),
+                              const SizedBox(height: 4),
+                              _TelemetryLine(
+                                label: 'Face-indexed photos',
+                                value: '${status.faceIndexedCount}',
+                              ),
+                              const SizedBox(height: 4),
+                              _TelemetryLine(
+                                label: 'Server vectors available',
+                                value: '${status.cloudAvailableCount}',
+                              ),
+                              const SizedBox(height: 4),
+                              _TelemetryLine(
+                                label: 'Remaining to hydrate',
+                                value: '$pendingFiles',
+                              ),
+                              const SizedBox(height: 4),
+                              _TelemetryLine(
+                                label: 'Query encoder',
+                                value: isClipTextReady
+                                    ? 'Gemma 2 Q4 (Ready)'
+                                    : 'Gemma 2 Q4 (On search)',
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                      const SizedBox(height: 8),
+                      MenuComponent(
+                        title: _isTriggeringCloudSync || syncProgress.isSyncing
+                            ? 'Syncing cloud vectors...'
+                            : 'Sync vectors from cloud',
+                        leading: const HugeIcon(
+                          icon: HugeIcons.strokeRoundedCloudDownload,
+                          size: IconSizes.small,
+                        ),
+                        trailing:
+                            _isTriggeringCloudSync || syncProgress.isSyncing
+                            ? EnteLoadingWidget(
+                                size: 12,
+                                color: colors.fillDark,
+                              )
+                            : null,
+                        onTap:
+                            (_isTriggeringCloudSync || syncProgress.isSyncing)
+                            ? null
+                            : _syncFromCloudNow,
+                      ),
+                      if (!_isDeviceHealthy && pendingFiles > 0) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          context.strings.indexingPausedStatusDescription,
+                          style: TextStyles.mini.copyWith(
+                            color: colors.textLight,
+                          ),
+                        ),
+                      ],
+                      if (MLService.instance.showClusteringIsHappening)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: MenuComponent(
+                            title: context.strings.clusteringProgress,
+                            leading: const HugeIcon(
+                              icon: HugeIcons.strokeRoundedSparkles,
+                              size: IconSizes.small,
+                            ),
+                            trailing: Text(
+                              context.strings.currentlyRunning,
+                              style: TextStyles.mini.copyWith(
+                                color: colors.textLight,
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (!hasWifi && pendingFiles > 0)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: MenuComponent(
+                            title: context.strings.waitingForWifi,
+                            leading: const HugeIcon(
+                              icon: HugeIcons.strokeRoundedWifi02,
+                              size: IconSizes.small,
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               );
             }
             return const EnteLoadingWidget();
@@ -530,6 +688,32 @@ class MLStatusWidgetState extends State<MLStatusWidget> {
           const SizedBox(height: 8),
           _MLProcessingIssuesBlurb(itemCount: decryptionIssueCount),
         ],
+      ],
+    );
+  }
+}
+
+class _TelemetryLine extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _TelemetryLine({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.componentColors;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Flexible(
+          child: Text(
+            label,
+            style: TextStyles.mini.copyWith(color: colors.textLight),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(value, style: TextStyles.mini.copyWith(color: colors.textBase)),
       ],
     );
   }
