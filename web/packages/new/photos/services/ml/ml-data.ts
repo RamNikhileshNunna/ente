@@ -160,12 +160,14 @@ export const fetchMLData = async (
     ]);
 
     const result = new Map<number, RemoteMLData>();
-    for (const remoteFileData of remoteFileDatas) {
+    const decryptEntry = async (
+        remoteFileData: (typeof remoteFileDatas)[number],
+    ) => {
         const { fileID, updatedAt } = remoteFileData;
         const file = filesByID.get(fileID);
         if (!file) {
             log.warn(`Ignoring ML data for unknown file id ${fileID}`);
-            continue;
+            return;
         }
 
         try {
@@ -184,6 +186,13 @@ export const fetchMLData = async (
             // reindexed and uploaded correctly again.
             log.warn(`Ignoring unparseable ML data for file id ${fileID}`, e);
         }
+    };
+    // Decompression and crypto-worker calls yield asynchronously. Keep a small
+    // number in flight instead of paying every round trip serially.
+    for (let offset = 0; offset < remoteFileDatas.length; offset += 8) {
+        await Promise.all(
+            remoteFileDatas.slice(offset, offset + 8).map(decryptEntry),
+        );
     }
     log.debug(() => `Fetched ML data for ${result.size} files`);
     return result;

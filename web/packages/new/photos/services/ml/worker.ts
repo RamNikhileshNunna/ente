@@ -18,10 +18,11 @@ import {
 } from "./blob";
 import {
     _clipMatches,
-    clearCachedCLIPIndexes,
-    clipIndexingVersion,
-    indexCLIP,
+    isCompatibleCLIPIndex,
+    upsertCachedCLIPIndexes,
+    warmCachedCLIPIndexes,
     type CLIPIndex,
+    type LocalCLIPIndex,
 } from "./clip";
 import {
     _clusterFaces,
@@ -32,6 +33,8 @@ import { saveFaceCrops } from "./crop";
 import {
     markIndexingFailed,
     readNextIndexableFileIDs,
+    saveCLIPIndexes,
+    savedCLIPFileIDs,
     savedFaceIndexes,
     saveIndexes,
     updateAssumingLocalFiles,
@@ -121,6 +124,7 @@ export class MLWorker {
      * drained.
      */
     private countSinceLastIdle = 0;
+    private lastRemoteCLIPSyncAt = 0;
 
     /**
      * Initialize a new {@link MLWorker}.
@@ -139,6 +143,7 @@ export class MLWorker {
     init(port: MessagePort, delegate: MLWorkerDelegate) {
         this.electron = wrap<ElectronMLWorker>(port);
         this.delegate = delegate;
+        setTimeout(() => warmCachedCLIPIndexes(), 0);
     }
 
     /**
@@ -153,6 +158,9 @@ export class MLWorker {
      * idle.
      */
     index() {
+        // A collection sync can bring vectors for files whose faces were already
+        // indexed, so do not limit vector hydration to the face queue.
+        this.lastRemoteCLIPSyncAt = 0;
         const nextIdle = new Promise<number>((resolve) =>
             this.onNextIdles.push(resolve),
         );
@@ -284,6 +292,7 @@ export class MLWorker {
 
     /** Return the next batch of items to backfill (if any). */
     private async backfillQ() {
+        await this.hydrateRemoteCLIPIndexes();
         // Find files that our local DB thinks need syncing.
         const fileByID = await syncWithLocalFilesAndGetFilesToIndex(200);
         if (!fileByID.size) return [];
@@ -307,6 +316,59 @@ export class MLWorker {
             processableUploadItem: undefined,
             remoteMLData: mlDataByID.get(id),
         }));
+    }
+
+    /** Make synced image vectors searchable before downloading photos for faces. */
+    private async hydrateRemoteCLIPIndexes() {
+        if (
+            !self.navigator.onLine ||
+            Date.now() - this.lastRemoteCLIPSyncAt < 300_000
+        )
+            return;
+        const files = new Map(
+            (await savedCollectionFiles()).map((f) => [f.id, f]),
+        );
+        await updateAssumingLocalFiles(
+            [...files.keys()],
+            await savedTrashItemFileIDs(),
+        );
+        const cached = new Set(await savedCLIPFileIDs());
+        const pending = [...files.values()].filter(
+            (file) => !cached.has(file.id),
+        );
+        this.state = "fetching";
+        // Bound both network concurrency and decrypted data held in memory.
+        // Serial requests leave large libraries waiting on network round trips.
+        for (let offset = 0; offset < pending.length; offset += 800) {
+            await Promise.all(
+                [0, 200, 400, 600].map(async (start) => {
+                    const files = pending.slice(
+                        offset + start,
+                        offset + start + 200,
+                    );
+                    if (!files.length) return;
+                    const remote = await fetchMLData(
+                        new Map(files.map((f) => [f.id, f])),
+                    );
+                    const indexes = [...remote].flatMap(([fileID, data]) => {
+                        const clip = data.parsed?.clip;
+                        return isCompatibleCLIPIndex(clip)
+                            ? [{ fileID, embedding: clip.embedding }]
+                            : [];
+                    });
+                    if (indexes.length > 0) {
+                        await saveCLIPIndexes(indexes);
+                        upsertCachedCLIPIndexes(indexes);
+                        this.delegate?.workerDidUpdateStatus();
+                    }
+                }),
+            );
+            await wait(0);
+        }
+        this.lastRemoteCLIPSyncAt = Date.now();
+        log.info(
+            `Synced remote image vectors for ${pending.length} candidate files`,
+        );
     }
 
     /**
@@ -371,6 +433,7 @@ const indexNextBatch = async (
 
     // Keep track if any of the items failed.
     let failureCount = 0;
+    const savedClips: LocalCLIPIndex[] = [];
 
     // Index up to 4 items simultaneously.
     const tasks = new Array<Promise<void> | undefined>(4).fill(undefined);
@@ -383,7 +446,8 @@ const indexNextBatch = async (
                 // invocation.
                 tasks[j] = ((item: IndexableItem, j: number) =>
                     index(item, electron)
-                        .then(() => {
+                        .then((savedClip) => {
+                            if (savedClip) savedClips.push(savedClip);
                             tasks[j] = undefined;
                         })
                         .catch((e: unknown) => {
@@ -410,8 +474,11 @@ const indexNextBatch = async (
     // Wait for the pending tasks to drain out.
     await Promise.all(tasks.filter((task) => task !== undefined));
 
-    // Clear any cached CLIP indexes, since now we might have new ones.
-    clearCachedCLIPIndexes();
+    // Incrementally update the in-memory vector cache only when CLIP vectors
+    // were saved, avoiding full IndexedDB reloads after face-only batches.
+    if (savedClips.length > 0) {
+        upsertCachedCLIPIndexes(savedClips);
+    }
 
     const indexedCount = items.length - failureCount;
 
@@ -492,7 +559,7 @@ const syncWithLocalFilesAndGetFilesToIndex = async (
 const index = async (
     { file, processableUploadItem, remoteMLData }: IndexableItem,
     electron: ElectronMLWorker,
-) => {
+): Promise<LocalCLIPIndex | undefined> => {
     const f = fileLogID(file);
     const fileID = file.id;
 
@@ -517,26 +584,25 @@ const index = async (
     }
 
     let existingCLIPIndex: CLIPIndex | undefined;
-    if (
-        existingRemoteCLIPIndex &&
-        existingRemoteCLIPIndex.version >= clipIndexingVersion
-    ) {
+    if (isCompatibleCLIPIndex(existingRemoteCLIPIndex)) {
         const { embedding } = existingRemoteCLIPIndex;
         existingCLIPIndex = { embedding };
     }
+    const localCLIPIndex: LocalCLIPIndex | undefined = existingCLIPIndex
+        ? { fileID, ...existingCLIPIndex }
+        : undefined;
 
-    // If we already have all the ML data types then just update our local db
-    // and return.
-
-    if (existingFaceIndex && existingCLIPIndex) {
+    // Local CLIP image embedding generation is disabled on desktop/web: we only
+    // hydrate remote v2 CLIP embeddings when present and run face indexing as usual.
+    if (existingFaceIndex) {
         await saveIndexes(
             { fileID, ...existingFaceIndex },
-            { fileID, ...existingCLIPIndex },
+            localCLIPIndex,
         );
-        return;
+        return localCLIPIndex;
     }
 
-    // There is at least one ML data type that still needs to be indexed.
+    // Face index still needs to be generated locally.
 
     let renderableBlob: Blob;
     try {
@@ -569,15 +635,11 @@ const index = async (
 
     try {
         let faceIndex: FaceIndex;
-        let clipIndex: CLIPIndex;
 
         const startTime = Date.now();
 
         try {
-            [faceIndex, clipIndex] = await Promise.all([
-                existingFaceIndex ?? indexFaces(file, image, electron),
-                existingCLIPIndex ?? indexCLIP(image, electron),
-            ]);
+            faceIndex = await indexFaces(file, image, electron);
         } catch (e) {
             // See: [Note: Transient and permanent indexing failures]
             await markIndexingFailed(fileID);
@@ -586,10 +648,7 @@ const index = async (
 
         log.debug(() => {
             const ms = Date.now() - startTime;
-            const msg = [];
-            if (!existingFaceIndex) msg.push(`${faceIndex.faces.length} faces`);
-            if (!existingCLIPIndex) msg.push("clip");
-            return `Indexed ${msg.join(" and ")} in ${f} (${ms} ms)`;
+            return `Indexed ${faceIndex.faces.length} faces in ${f} (${ms} ms)`;
         });
 
         const remoteFaceIndex = existingRemoteFaceIndex ?? {
@@ -598,24 +657,15 @@ const index = async (
             ...faceIndex,
         };
 
-        const remoteCLIPIndex = existingRemoteCLIPIndex ?? {
-            version: clipIndexingVersion,
-            client: clientIdentifier,
-            ...clipIndex,
-        };
-
         // Perform an "upsert" by using the existing raw data we got from the
-        // remote as the base, and inserting or overwriting only the parts we
-        // actually (re)indexed. Preserving the raw entry for a kept
-        // face/clip retains any inner keys that the current client's Zod
-        // schema doesn't know about (e.g. a `flags` bitmask set by a
-        // different client). See: [Note: Preserve unknown ML data fields].
+        // remote as the base, and inserting or overwriting only the face index.
+        // Preserving the raw entry retains any inner keys or remote CLIP data.
+        // See: [Note: Preserve unknown ML data fields].
 
         const existingRawMLData = remoteMLData?.raw ?? {};
         const rawMLData: RawRemoteMLData = {
             ...existingRawMLData,
-            ...(existingFaceIndex ? {} : { face: remoteFaceIndex }),
-            ...(existingCLIPIndex ? {} : { clip: remoteCLIPIndex }),
+            face: remoteFaceIndex,
         };
 
         log.debug(() => ["Uploading ML data", rawMLData]);
@@ -636,20 +686,22 @@ const index = async (
             throw e;
         }
 
-        await saveIndexes({ fileID, ...faceIndex }, { fileID, ...clipIndex });
+        await saveIndexes(
+            { fileID, ...faceIndex },
+            localCLIPIndex,
+        );
 
         // This step, saving face crops, is conceptually not part of the
         // indexing pipeline; we just do it here since we have already have the
         // ImageBitmap at hand.
-        if (!existingFaceIndex) {
-            try {
-                await saveFaceCrops(image.bitmap, faceIndex);
-            } catch (e) {
-                // Ignore errors that happen during this since it does not
-                // impact the generated face index.
-                log.error(`Failed to save face crops for ${f}`, e);
-            }
+        try {
+            await saveFaceCrops(image.bitmap, faceIndex);
+        } catch (e) {
+            // Ignore errors that happen during this since it does not
+            // impact the generated face index.
+            log.error(`Failed to save face crops for ${f}`, e);
         }
+        return localCLIPIndex;
     } finally {
         image.bitmap.close();
     }

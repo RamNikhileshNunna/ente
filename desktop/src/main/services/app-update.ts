@@ -9,6 +9,8 @@ import { userPreferences } from "../stores/user-preferences";
 import { isDev } from "../utils/electron";
 
 export const setupAutoUpdater = (mainWindow: BrowserWindow) => {
+    // Custom ML builds must not be replaced with stock MobileCLIP builds.
+    if (process.env.ENTE_DISABLE_AUTO_UPDATE === "1") return;
     autoUpdater.logger = electronLog;
     autoUpdater.autoDownload = false;
     // This is going to be the default at some point, right now if we don't
@@ -106,6 +108,7 @@ export const setupAutoUpdater = (mainWindow: BrowserWindow) => {
  * Check for app update check ignoring any previously saved skips / mutes.
  */
 export const forceCheckForAppUpdates = (mainWindow: BrowserWindow) => {
+    if (process.env.ENTE_DISABLE_AUTO_UPDATE === "1") return;
     userPreferences.delete("skipAppVersion");
     userPreferences.delete("muteUpdateNotificationVersion");
     void checkForUpdatesAndNotify(mainWindow, { notifyImmediately: true });

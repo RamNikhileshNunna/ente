@@ -8,11 +8,11 @@
 // See [Note: Using Electron APIs in UtilityProcess] about what we can and
 // cannot import.
 
-import Tokenizer from "clip-bpe-js";
 import { expose } from "comlink";
 import { net } from "electron/main";
-import { existsSync } from "fs";
+import { existsSync, statSync } from "fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import * as ort from "onnxruntime-node";
 import { z } from "zod";
@@ -29,6 +29,9 @@ process.on("uncaughtException", (e, origin) => log.error(origin, e));
 process.parentPort.once("message", (e) => {
     // Initialize ourselves with the data we got from our parent.
     parseInitData(e.data);
+    void cachedCLIPTextRuntime().catch((err: unknown) => {
+        log.warn("Failed to pre-warm EmbeddingGemma 2 text runtime", err);
+    });
     // Expose an instance of `ElectronMLWorker` on the port we got from our
     // parent.
     expose(
@@ -86,6 +89,7 @@ const parseInitData = (data: unknown) => {
 const makeCachedInferenceSession = (
     modelName: string,
     modelByteSize: number,
+    sessionOptions?: InferenceSessionOptions,
 ) => {
     let session: Promise<ort.InferenceSession> | undefined;
 
@@ -93,7 +97,7 @@ const makeCachedInferenceSession = (
         modelPathDownloadingIfNeeded(modelName, modelByteSize);
 
     const createSession = (modelPath: string) =>
-        createInferenceSession(modelPath);
+        createInferenceSession(modelPath, sessionOptions);
 
     const cachedInferenceSession = () =>
         (session ??= download().then(createSession));
@@ -101,11 +105,69 @@ const makeCachedInferenceSession = (
     return cachedInferenceSession;
 };
 
+const ENTE_MODELS_BASE_URL = "https://models.ente.com";
+const GEMMA2_MODEL_BASE_URL =
+    "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main";
+
+interface ModelAssetSpec {
+    localRelativePath: string;
+    downloadUrl: string;
+    expectedByteSize: number;
+}
+
+const GEMMA2_TEXT_MODEL: ModelAssetSpec = {
+    localRelativePath: path.join("embeddinggemma2", "model_q4.onnx"),
+    downloadUrl: `${GEMMA2_MODEL_BASE_URL}/onnx/model_q4.onnx`,
+    expectedByteSize: 490742,
+};
+
+const GEMMA2_TEXT_MODEL_DATA: ModelAssetSpec = {
+    localRelativePath: path.join("embeddinggemma2", "model_q4.onnx_data"),
+    downloadUrl: `${GEMMA2_MODEL_BASE_URL}/onnx/model_q4.onnx_data`,
+    expectedByteSize: 174028800,
+};
+
+const GEMMA2_TOKENIZER: ModelAssetSpec = {
+    localRelativePath: path.join("embeddinggemma2", "tokenizer.json"),
+    downloadUrl: `${GEMMA2_MODEL_BASE_URL}/tokenizer.json`,
+    expectedByteSize: 32170510,
+};
+
+/**
+ * Download the asset described by {@link spec} if missing or size-mismatched.
+ */
+const ensureAsset = async (spec: ModelAssetSpec): Promise<string> => {
+    const assetPath = modelSavePath(spec.localRelativePath);
+
+    if (!existsSync(assetPath)) {
+        log.info(`ML asset not found (${spec.localRelativePath}), downloading`);
+        await downloadModel(
+            assetPath,
+            spec.downloadUrl,
+            spec.localRelativePath,
+        );
+    } else {
+        const size = (await fs.stat(assetPath)).size;
+        if (size !== spec.expectedByteSize) {
+            log.error(
+                `The size ${size} of asset ${spec.localRelativePath} does not match expected ${spec.expectedByteSize}, downloading again`,
+            );
+            await downloadModel(
+                assetPath,
+                spec.downloadUrl,
+                spec.localRelativePath,
+            );
+        }
+    }
+
+    return assetPath;
+};
+
 /**
  * Download the model named {@link modelName} if we don't already have it.
  *
- * Also verify that the size of the model we get matches {@expectedByteSize} (if
- * not, redownload it).
+ * Also verify that the size of the model we get matches {@link expectedByteSize}
+ * (if not, redownload it).
  *
  * @returns the path to the model on the local machine.
  */
@@ -113,24 +175,12 @@ const modelPathDownloadingIfNeeded = async (
     modelName: string,
     expectedByteSize: number,
 ) => {
-    const modelPath = modelSavePath(modelName);
-
     await cleanupOldModelsIfNeeded();
-
-    if (!existsSync(modelPath)) {
-        log.info("CLIP image model not found, downloading");
-        await downloadModel(modelPath, modelName);
-    } else {
-        const size = (await fs.stat(modelPath)).size;
-        if (size !== expectedByteSize) {
-            log.error(
-                `The size ${size} of model ${modelName} does not match the expected size, downloading again`,
-            );
-            await downloadModel(modelPath, modelName);
-        }
-    }
-
-    return modelPath;
+    return ensureAsset({
+        localRelativePath: modelName,
+        downloadUrl: `${ENTE_MODELS_BASE_URL}/${modelName}`,
+        expectedByteSize,
+    });
 };
 
 /**
@@ -147,7 +197,11 @@ const cleanupOldModelsIfNeeded = async () => {
         "clip-text-vit-32-uint8.onnx",
         "mobileclip_s2_image.onnx",
         "mobileclip_s2_image_opset18_rgba_sim.onnx",
+        "mobileclip_s2_image_opset18_rgba_opt.onnx",
         "mobileclip_s2_text_int32.onnx",
+        "mobileclip_s2_text_opset18_quant.onnx",
+        path.join("embeddinggemma2", "vision_encoder_q4.onnx"),
+        path.join("embeddinggemma2", "vision_encoder_q4.onnx_data"),
         "yolov5s_face_640_640_dynamic.onnx",
         "yolov5s_face_opset18_rgba_opt.onnx",
     ];
@@ -165,97 +219,329 @@ const cleanupOldModelsIfNeeded = async () => {
 const modelSavePath = (modelName: string) =>
     path.join(userDataPath(), "models", modelName);
 
-const downloadModel = async (saveLocation: string, name: string) => {
+const downloadModel = async (
+    saveLocation: string,
+    url: string,
+    displayName: string,
+) => {
     // `mkdir -p` the directory where we want to save the model.
     const saveDir = path.dirname(saveLocation);
     await fs.mkdir(saveDir, { recursive: true });
-    // Download.
-    log.info(`Downloading ML model from ${name}`);
-    const url = `https://models.ente.com/${name}`;
+    // Download into a temporary file then rename atomically on completion.
+    log.info(`Downloading ML model ${displayName}`);
     const res = await net.fetch(url);
     if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
     const body = res.body;
-    if (!body) throw new Error(`Received an null response for ${url}`);
-    // Save.
-    await writeStream(saveLocation, body);
-    log.info(`Downloaded CLIP model ${name}`);
+    if (!body) throw new Error(`Received a null response for ${url}`);
+    const tmpLocation = `${saveLocation}.tmp`;
+    await writeStream(tmpLocation, body);
+    await fs.rename(tmpLocation, saveLocation);
+    log.info(`Downloaded ML model ${displayName}`);
 };
 
+const hasValidLocalAsset = (spec: ModelAssetSpec): boolean => {
+    const assetPath = modelSavePath(spec.localRelativePath);
+    if (!existsSync(assetPath)) return false;
+    try {
+        return statSync(assetPath).size === spec.expectedByteSize;
+    } catch {
+        return false;
+    }
+};
+
+const areCLIPTextAssetsReadyLocally = (): boolean =>
+    hasValidLocalAsset(GEMMA2_TEXT_MODEL) &&
+    hasValidLocalAsset(GEMMA2_TEXT_MODEL_DATA) &&
+    hasValidLocalAsset(GEMMA2_TOKENIZER);
+
+interface InferenceSessionOptions {
+    preferCuda?: boolean;
+    cpuThreads?: number;
+}
+
+const interactiveCpuThreads = () =>
+    Math.min(8, Math.max(2, Math.floor(os.cpus().length / 2)));
+
 /**
- * Create an ONNX {@link InferenceSession} with some defaults.
+ * Create an ONNX {@link InferenceSession}, preferring CUDA when available and
+ * falling back cleanly to CPU.
  */
-const createInferenceSession = (modelPath: string) =>
-    ort.InferenceSession.create(modelPath, {
-        // Restrict the number of threads to 1.
-        intraOpNumThreads: 1,
-        // Be more conservative with RAM usage.
-        enableCpuMemArena: false,
+const createInferenceSession = async (
+    modelPath: string,
+    { preferCuda = true, cpuThreads = 1 }: InferenceSessionOptions = {},
+): Promise<ort.InferenceSession> => {
+    const modelLabel = path.basename(modelPath);
+    if (preferCuda && process.env.ENTE_DISABLE_CUDA !== "1") {
+        try {
+            const session = await ort.InferenceSession.create(modelPath, {
+                executionProviders: ["cuda", "cpu"],
+                logSeverityLevel: 3,
+            });
+            log.info(`ONNX CUDA session active for ${modelLabel}`);
+            return session;
+        } catch (err) {
+            log.warn(
+                `CUDA ONNX session unavailable for ${modelLabel}, falling back to CPU`,
+                err,
+            );
+        }
+    }
+
+    return ort.InferenceSession.create(modelPath, {
+        executionProviders: ["cpu"],
+        intraOpNumThreads: cpuThreads,
+        enableCpuMemArena: cpuThreads > 1,
+        logSeverityLevel: 3,
     });
-
-const cachedCLIPImageSession = makeCachedInferenceSession(
-    "mobileclip_s2_image_opset18_rgba_opt.onnx",
-    143099752 /* 143 MB */,
-);
-
-/**
- * Compute CLIP embeddings for an image.
- *
- * The embeddings are computed using ONNX runtime, with MobileCLIP as the model.
- */
-export const computeCLIPImageEmbedding = async (
-    input: Uint8ClampedArray,
-    inputShape: number[],
-) => {
-    const session = await cachedCLIPImageSession();
-    const inputArray = new Uint8Array(input.buffer);
-    const feeds = { input: new ort.Tensor("uint8", inputArray, inputShape) };
-    const t = Date.now();
-    const results = await session.run(feeds);
-    log.debugString(`ONNX/CLIP image embedding took ${Date.now() - t} ms`);
-    /* Need these model specific casts to type the result */
-    return results.output!.data as Float32Array;
 };
 
-const cachedCLIPTextSession = makeCachedInferenceSession(
-    "mobileclip_s2_text_opset18_quant.onnx",
-    67144712 /* 67 MB */,
-);
+/**
+ * Local CLIP image embedding generation is intentionally disabled on desktop;
+ * 768-dim EmbeddingGemma 2 image embeddings are synced from remote mldata.
+ */
+export const computeCLIPImageEmbedding = (): Promise<Float32Array> =>
+    Promise.reject(
+        new Error(
+            "Local CLIP image embedding generation is disabled; embeddings are synced from remote mldata",
+        ),
+    );
 
-let _tokenizer: Tokenizer | undefined;
-const getTokenizer = () => (_tokenizer ??= new Tokenizer());
+const BOS_TOKEN_ID = 2;
+const EOS_TOKEN_ID = 1;
+const QUERY_PREFIX = "task: search result | query: ";
+
+const formatGemma2SearchQuery = (query: string) =>
+    query.startsWith("task:") ? query : `${QUERY_PREFIX}${query}`;
+
+class Gemma2Tokenizer {
+    private readonly vocab: Map<string, number>;
+    private readonly merges: Map<string, Map<string, number>>;
+    private readonly cache = new Map<string, number[]>();
+    private readonly unkId: number;
+
+    private constructor(
+        vocab: Map<string, number>,
+        merges: Map<string, Map<string, number>>,
+        unkId: number,
+    ) {
+        this.vocab = vocab;
+        this.merges = merges;
+        this.unkId = unkId;
+    }
+
+    static async fromTokenizerJsonPath(
+        filePath: string,
+    ): Promise<Gemma2Tokenizer> {
+        const raw = await fs.readFile(filePath, "utf8");
+        const parsed = JSON.parse(raw) as
+            | {
+                  model?: {
+                      vocab?: Record<string, number>;
+                      merges?: [string, string][];
+                  };
+              }
+            | null
+            | undefined;
+        const rawVocab = parsed?.model?.vocab;
+        const rawMerges = parsed?.model?.merges;
+        if (!rawVocab || !Array.isArray(rawMerges) || rawMerges.length === 0) {
+            throw new Error(
+                "Invalid EmbeddingGemma 2 tokenizer.json: missing vocab or merges",
+            );
+        }
+
+        const vocab = new Map<string, number>(Object.entries(rawVocab));
+        if (vocab.size === 0) {
+            throw new Error(
+                "Invalid EmbeddingGemma 2 tokenizer.json: empty vocab",
+            );
+        }
+
+        const merges = new Map<string, Map<string, number>>();
+        for (let rank = 0; rank < rawMerges.length; rank++) {
+            const pair = rawMerges[rank]!;
+            const first = pair[0];
+            const second = pair[1];
+            let secondMap = merges.get(first);
+            if (!secondMap) {
+                secondMap = new Map<string, number>();
+                merges.set(first, secondMap);
+            }
+            secondMap.set(second, rank);
+        }
+
+        const unkId = vocab.get("<unk>") ?? 3;
+        return new Gemma2Tokenizer(vocab, merges, unkId);
+    }
+
+    tokenize(text: string): number[] {
+        const ids: number[] = [BOS_TOKEN_ID];
+        if (text.length > 0) {
+            const cached = this.cache.get(text);
+            if (cached) {
+                ids.push(...cached);
+            } else {
+                const encoded = this.encodeBpe(text);
+                if (this.cache.size > 1024) {
+                    this.cache.clear();
+                }
+                this.cache.set(text, encoded);
+                ids.push(...encoded);
+            }
+        }
+        ids.push(EOS_TOKEN_ID);
+        return ids;
+    }
+
+    private encodeBpe(text: string): number[] {
+        const normalized = text.replace(/ /g, "\u2581");
+        let symbols: string[] = [];
+
+        for (const ch of normalized) {
+            if (this.vocab.has(ch)) {
+                symbols.push(ch);
+            } else {
+                const utf8Bytes = Buffer.from(ch, "utf8");
+                for (const b of utf8Bytes) {
+                    symbols.push(
+                        `<0x${b.toString(16).toUpperCase().padStart(2, "0")}>`,
+                    );
+                }
+            }
+        }
+
+        while (symbols.length > 1) {
+            let bestRank: number | undefined;
+            let bestFirst: string | undefined;
+            let bestSecond: string | undefined;
+
+            for (let i = 0; i < symbols.length - 1; i++) {
+                const first = symbols[i]!;
+                const second = symbols[i + 1]!;
+                const rank = this.merges.get(first)?.get(second);
+                if (
+                    rank !== undefined &&
+                    (bestRank === undefined || rank < bestRank)
+                ) {
+                    bestRank = rank;
+                    bestFirst = first;
+                    bestSecond = second;
+                }
+            }
+
+            if (bestFirst === undefined || bestSecond === undefined) {
+                break;
+            }
+
+            const nextSymbols: string[] = [];
+            let i = 0;
+            while (i < symbols.length) {
+                if (
+                    i + 1 < symbols.length &&
+                    symbols[i] === bestFirst &&
+                    symbols[i + 1] === bestSecond
+                ) {
+                    nextSymbols.push(bestFirst + bestSecond);
+                    i += 2;
+                } else {
+                    nextSymbols.push(symbols[i]!);
+                    i += 1;
+                }
+            }
+            symbols = nextSymbols;
+        }
+
+        return symbols.map((sym) => this.vocab.get(sym) ?? this.unkId);
+    }
+}
+
+interface CLIPTextRuntime {
+    session: ort.InferenceSession;
+    tokenizer: Gemma2Tokenizer;
+}
+
+let _clipTextRuntimePromise: Promise<CLIPTextRuntime> | undefined;
+const cachedCLIPTextRuntime = (): Promise<CLIPTextRuntime> =>
+    (_clipTextRuntimePromise ??= (async () => {
+        await cleanupOldModelsIfNeeded();
+        const [modelPath, , tokenizerPath] = await Promise.all([
+            ensureAsset(GEMMA2_TEXT_MODEL),
+            ensureAsset(GEMMA2_TEXT_MODEL_DATA),
+            ensureAsset(GEMMA2_TOKENIZER),
+        ]);
+        const [session, tokenizer] = await Promise.all([
+            createInferenceSession(modelPath, {
+                preferCuda: true,
+                cpuThreads: interactiveCpuThreads(),
+            }),
+            Gemma2Tokenizer.fromTokenizerJsonPath(tokenizerPath),
+        ]);
+        return { session, tokenizer };
+    })().catch((e: unknown) => {
+        _clipTextRuntimePromise = undefined;
+        throw e;
+    }));
+
+const l2NormalizeFloat32 = (vec: Float32Array): Float32Array => {
+    let sumSq = 0;
+    for (const v of vec) {
+        sumSq += v * v;
+    }
+    const invNorm = sumSq > 0 ? 1 / Math.sqrt(sumSq) : 1;
+    const out = new Float32Array(vec.length);
+    for (let i = 0; i < vec.length; i++) {
+        out[i] = vec[i]! * invNorm;
+    }
+    return out;
+};
 
 /**
- * Compute CLIP embeddings for an text snippet.
- *
- * The embeddings are computed using ONNX runtime, with MobileCLIP as the model.
+ * Compute text search query embeddings using ONNX Runtime with Google
+ * EmbeddingGemma 2 ONNX Q4 (768-dim).
  */
 export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
-    const sessionOrSkip = await Promise.race([
-        cachedCLIPTextSession(),
-        // Wait a bit to get the session promise to resolved the first time this
-        // code runs on each app start (in these cases the model will already be
-        // downloaded, so session creation should take only a 1 or 2 ticks: file
-        // system stat, and ort.InferenceSession.create).
-        wait(50).then(() => 1),
-    ]);
+    const runtime = areCLIPTextAssetsReadyLocally()
+        ? await cachedCLIPTextRuntime()
+        : await Promise.race([
+              cachedCLIPTextRuntime(),
+              wait(50).then(() => 1 as const),
+          ]);
 
-    // Don't wait for the download to complete.
-    if (typeof sessionOrSkip == "number") {
+    // Don't wait for an active download to complete.
+    if (typeof runtime === "number") {
         log.info(
-            "Ignoring CLIP text embedding request because model download is pending",
+            "Ignoring CLIP text embedding request because EmbeddingGemma 2 download is pending",
         );
         return undefined;
     }
 
-    const session = sessionOrSkip;
-    const tokenizer = getTokenizer();
-    const tokenizedText = Int32Array.from(tokenizer.encodeForCLIP(text));
-    const feeds = { input: new ort.Tensor("int32", tokenizedText, [1, 77]) };
+    const { session, tokenizer } = runtime;
+    const formatted = formatGemma2SearchQuery(text);
+    const tokenIds = tokenizer.tokenize(formatted);
+    const seqLen = tokenIds.length;
+    const inputIds = BigInt64Array.from(tokenIds, (id) => BigInt(id));
+    const attentionMask = new BigInt64Array(seqLen).fill(1n);
+    const emptyFeatures = new Float32Array(0);
+
+    const feeds = {
+        input_ids: new ort.Tensor("int64", inputIds, [1, seqLen]),
+        attention_mask: new ort.Tensor("int64", attentionMask, [1, seqLen]),
+        image_features: new ort.Tensor("float32", emptyFeatures, [0, 512]),
+        video_features: new ort.Tensor("float32", emptyFeatures, [0, 512]),
+        audio_features: new ort.Tensor("float32", emptyFeatures, [0, 512]),
+    };
 
     const t = Date.now();
     const results = await session.run(feeds);
-    log.debugString(`ONNX/CLIP text embedding took ${Date.now() - t} ms`);
-    return results.output!.data as Float32Array;
+    log.debugString(
+        `ONNX/EmbeddingGemma2 text embedding took ${Date.now() - t} ms`,
+    );
+    const outputTensor =
+        results.sentence_embedding ?? Object.values(results)[0];
+    if (!outputTensor) {
+        throw new Error("EmbeddingGemma 2 session produced no output tensor");
+    }
+    return l2NormalizeFloat32(outputTensor.data as Float32Array);
 };
 
 const cachedFaceDetectionSession = makeCachedInferenceSession(

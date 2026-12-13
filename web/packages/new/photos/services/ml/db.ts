@@ -88,8 +88,8 @@ interface FileStatus {
 let _mlDB: ReturnType<typeof openMLDB> | undefined;
 
 const openMLDB = async () => {
-    const db = await openDB<MLDBSchema>("ml", 1, {
-        upgrade(db, oldVersion, newVersion) {
+    const db = await openDB<MLDBSchema>("ml", 2, {
+        upgrade(db, oldVersion, newVersion, transaction) {
             log.info(`Upgrading ML DB ${oldVersion} => ${newVersion}`);
             if (oldVersion < 1) {
                 db.createObjectStore("file-status", {
@@ -99,6 +99,24 @@ const openMLDB = async () => {
                 db.createObjectStore("clip-index", { keyPath: "fileID" });
                 db.createObjectStore("face-cluster", { keyPath: "id" });
                 db.createObjectStore("cluster-group", { keyPath: "id" });
+            }
+            if (oldVersion >= 1 && oldVersion < 2) {
+                // Purge legacy 512-dim MobileCLIP vectors and mark already-indexed
+                // files as indexable so remote v2 (768-dim) CLIP embeddings are
+                // hydrated from server mldata while preserving local face indexes.
+                void transaction.objectStore("clip-index").clear();
+                const fileStatusStore = transaction.objectStore("file-status");
+                void fileStatusStore.getAll().then((entries) => {
+                    for (const entry of entries) {
+                        if (entry.status === "indexed") {
+                            void fileStatusStore.put({
+                                ...entry,
+                                status: "indexable",
+                                failureCount: 0,
+                            });
+                        }
+                    }
+                });
             }
         },
         blocking() {
@@ -159,24 +177,30 @@ export const clearMLDB = async () => {
  */
 export const saveIndexes = async (
     faceIndex: LocalFaceIndex,
-    clipIndex: LocalCLIPIndex,
+    clipIndex?: LocalCLIPIndex,
 ) => {
     const { fileID } = faceIndex;
 
     const db = await mlDB();
     const tx = db.transaction(
-        ["file-status", "face-index", "clip-index"],
+        clipIndex
+            ? ["file-status", "face-index", "clip-index"]
+            : ["file-status", "face-index"],
         "readwrite",
     );
 
-    await Promise.all([
+    const ops: Promise<unknown>[] = [
         tx
             .objectStore("file-status")
             .put({ fileID, status: "indexed", failureCount: 0 }),
         tx.objectStore("face-index").put(faceIndex),
-        tx.objectStore("clip-index").put(clipIndex),
         tx.done,
-    ]);
+    ];
+    if (clipIndex) {
+        ops.push(tx.objectStore("clip-index").put(clipIndex));
+    }
+
+    await Promise.all(ops);
 };
 
 /**
@@ -211,6 +235,20 @@ export const savedFaceIndexes = async () => {
 export const savedCLIPIndexes = async () => {
     const db = await mlDB();
     return await db.getAll("clip-index");
+};
+
+/** Read coverage without loading every embedding into memory. */
+export const savedCLIPFileIDs = async () =>
+    (await mlDB()).getAllKeys("clip-index");
+
+/** Save remote image vectors independently of the face-indexing queue. */
+export const saveCLIPIndexes = async (indexes: LocalCLIPIndex[]) => {
+    if (!indexes.length) return;
+    const tx = (await mlDB()).transaction("clip-index", "readwrite");
+    await Promise.all([
+        ...indexes.map((index) => tx.store.put(index)),
+        tx.done,
+    ]);
 };
 
 /**

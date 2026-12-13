@@ -21,7 +21,8 @@
         "postinstall": "electron-builder install-app-deps",
         "lint": "prettier --check --log-level warn . && eslint && tsc",
         "lint:fix": "prettier --write --log-level warn . && eslint && tsc",
-        "prepare": "node scripts/vips.js"
+        "prepare": "node scripts/vips.js",
+        "test:gemma": "node scripts/test-gemma-integration.cjs"
     },
     "overrides": {
         "yauzl": "3.3.1"
@@ -40,7 +41,7 @@
         "lru-cache": "11.5.1",
         "next-electron-server": "1.0.0",
         "node-stream-zip": "1.15.0",
-        "onnxruntime-node": "1.22.0-rev",
+        "onnxruntime-node": "1.31.1",
         "zod": "4.4.3"
     },
     "devDependencies": {
