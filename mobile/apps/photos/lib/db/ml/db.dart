@@ -1797,7 +1797,9 @@ class MLDataDB with SqlDbBase implements IMLDataDB<int> {
     Logger("ClipDB").info("reading all embeddings from DB");
     final db = await asyncDB;
     final results = await db.getAll(
-      'SELECT $fileIDColumn, $embeddingColumn FROM $clipTable',
+      'SELECT $fileIDColumn, $embeddingColumn FROM $clipTable '
+      'WHERE $mlVersionColumn = ? AND LENGTH($embeddingColumn) = ?',
+      [clipMlVersion, ClipVectorDB.embeddingBytesLength],
     );
 
     // Convert rows to vectors

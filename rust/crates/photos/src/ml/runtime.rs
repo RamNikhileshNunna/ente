@@ -80,6 +80,7 @@ struct ModelSlotState {
     requested_policy: ExecutionProviderPolicy,
     fell_back_to_cpu: bool,
     pin_count: usize,
+    intra_threads: usize,
     session: Option<Session>,
 }
 
@@ -110,12 +111,17 @@ impl Deref for ModelSessionGuard<'_> {
 
 impl ModelSlot {
     fn new() -> Self {
+        Self::with_intra_threads(1)
+    }
+
+    fn with_intra_threads(intra_threads: usize) -> Self {
         Self {
             state: Mutex::new(ModelSlotState {
                 path: String::new(),
                 requested_policy: ExecutionProviderPolicy::default(),
                 fell_back_to_cpu: false,
                 pin_count: 0,
+                intra_threads: intra_threads.max(1),
                 session: None,
             }),
         }
@@ -227,7 +233,11 @@ impl ModelSlot {
         let model_name = state.path.rsplit('/').next().unwrap_or(&state.path);
         rt_log(&format!("loading {model_name}"));
         let t = std::time::Instant::now();
-        let session = onnx::build_session(&state.path, &effective_policy(state))?;
+        let session = onnx::build_session_with_threads(
+            &state.path,
+            &effective_policy(state),
+            state.intra_threads,
+        )?;
         rt_log(&format!("loaded {model_name} in {:?}", t.elapsed()));
         state.session = Some(session);
         Ok(())
@@ -282,11 +292,14 @@ fn pet_policy() -> ExecutionProviderPolicy {
 
 impl MlRuntime {
     fn new() -> Self {
+        let interactive_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
         Self {
             face_detection: ModelSlot::new(),
             face_embedding: ModelSlot::new(),
             clip_image: ModelSlot::new(),
-            clip_text: ModelSlot::new(),
+            clip_text: ModelSlot::with_intra_threads(interactive_threads),
             pet_face_detection: ModelSlot::new(),
             pet_face_embedding_dog: ModelSlot::new(),
             pet_face_embedding_cat: ModelSlot::new(),
@@ -421,6 +434,22 @@ impl MlRuntimeView<'_> {
             &self.config.model_paths.clip_text,
             &self.config.provider_policy,
             "missing model path: clipTextModelPath is required when running clip text",
+        )
+    }
+
+    pub fn clip_text_session_for_image(&self) -> MlResult<ModelSessionGuard<'_>> {
+        let explicit = self.config.model_paths.clip_text.trim();
+        let resolved: String = if !explicit.is_empty() {
+            explicit.to_string()
+        } else {
+            let vision_path = std::path::Path::new(self.config.model_paths.clip_image.trim());
+            let sibling = vision_path.with_file_name("model_q4.onnx");
+            sibling.to_string_lossy().into_owned()
+        };
+        self.runtime.clip_text.session_guard_for(
+            &resolved,
+            &self.config.provider_policy,
+            "missing model path: clipTextModelPath (model_q4.onnx) is required when running gemma2 image encoding",
         )
     }
 

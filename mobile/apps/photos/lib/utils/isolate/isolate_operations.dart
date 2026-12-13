@@ -7,6 +7,7 @@ import "package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart"
 import "package:ml_linalg/linalg.dart";
 import "package:photos/db/ml/clip_vector_db.dart";
 import "package:photos/models/ml/face/box.dart";
+import "package:photos/models/ml/ml_versions.dart";
 import "package:photos/models/ml/vector.dart";
 import "package:photos/services/machine_learning/face_ml/face_clustering/face_clustering_service.dart";
 import "package:photos/services/machine_learning/ml_constants.dart";
@@ -128,14 +129,36 @@ Future<dynamic> isolateFunction(
     /// MLIndexingIsolate
     case IsolateOperation.analyzeImage:
       final bool useRustMl = args["useRustMl"] as bool? ?? false;
-      if (useRustMl) {
+      final bool runClip = args["runClip"] as bool? ?? false;
+      if (useRustMl || runClip) {
         await _ensureRustLoaded();
       }
       final MLResult result;
       try {
-        result = useRustMl
-            ? await analyzeImageRust(args)
-            : await analyzeImageStatic(args);
+        if (useRustMl) {
+          result = await analyzeImageRust(args);
+        } else if (runClip) {
+          final bool runFaces = args["runFaces"] as bool? ?? false;
+          if (runFaces) {
+            result = await analyzeImageStatic({...args, "runClip": false});
+            final clipOnly = await analyzeImageRust({
+              ...args,
+              "runFaces": false,
+              "runClip": true,
+              "runPets": false,
+            });
+            result.clip = clipOnly.clip;
+          } else {
+            result = await analyzeImageRust({
+              ...args,
+              "runFaces": false,
+              "runClip": true,
+              "runPets": false,
+            });
+          }
+        } else {
+          result = await analyzeImageStatic(args);
+        }
       } on rust_ml.RustMlError_CorruptModel catch (e) {
         final file = File(e.field0);
         if (await file.exists()) {
@@ -493,7 +516,7 @@ Future<void> _ensureRustRuntimePrepared(Map<String, dynamic> args) async {
   if (modelPaths.faceEmbedding.trim().isEmpty) {
     missingModelPaths.add("faceEmbeddingModelPath");
   }
-  if (modelPaths.clipImage.trim().isEmpty) {
+  if (isLocalClipImageGenerationEnabled && modelPaths.clipImage.trim().isEmpty) {
     missingModelPaths.add("clipImageModelPath");
   }
   if (missingModelPaths.isNotEmpty) {

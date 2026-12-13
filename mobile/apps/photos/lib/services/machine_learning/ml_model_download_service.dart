@@ -2,11 +2,11 @@ import "dart:async";
 
 import "package:connectivity_plus/connectivity_plus.dart";
 import "package:logging/logging.dart";
+import "package:photos/models/ml/ml_versions.dart";
 import "package:photos/service_locator.dart"
     show flagService, hasGrantedMLConsent, isLocalGalleryMode, localSettings;
 import "package:photos/services/machine_learning/ml_models_overview.dart";
 import "package:photos/services/machine_learning/semantic_search/clip/clip_text_encoder.dart";
-import "package:photos/services/remote_assets_service.dart";
 import "package:photos/utils/network_util.dart";
 import "package:synchronized/synchronized.dart";
 
@@ -34,13 +34,7 @@ class MLModelDownloadService {
   }
 
   Future<bool> canLoadClipTextModel() async {
-    final hasModel = await RemoteAssetsService.instance.hasAsset(
-      ClipTextEncoder.instance.modelRemotePath,
-    );
-    final hasVocab = await RemoteAssetsService.instance.hasAsset(
-      ClipTextEncoder.instance.vocabRemotePath,
-    );
-    if (hasModel && hasVocab) {
+    if (await ClipTextEncoder.instance.hasAllModelAssets()) {
       return true;
     }
     return isLocalGalleryMode || await canUseHighBandwidth();
@@ -139,7 +133,10 @@ class MLModelDownloadService {
 
   List<Future<void>> _indexingModelDownloads(bool forceRefresh) {
     final models = <MLModels>[
-      ...coreIndexingModels,
+      for (final model in coreIndexingModels)
+        if (isLocalClipImageGenerationEnabled ||
+            model != MLModels.clipImageEncoder)
+          model,
       if (_shouldDownloadPetModels) ...petIndexingModels,
     ];
     return [
@@ -151,11 +148,7 @@ class MLModelDownloadService {
     return [
       for (final model in nonIndexingModels)
         model.model.downloadModel(forceRefresh),
-      RemoteAssetsService.instance.getAssetPath(
-        ClipTextEncoder.instance.vocabRemotePath,
-        refetch: forceRefresh,
-        expectedSha256: ClipTextEncoder.instance.vocabSha256,
-      ),
+      ClipTextEncoder.instance.downloadTokenizer(forceRefresh),
     ];
   }
 

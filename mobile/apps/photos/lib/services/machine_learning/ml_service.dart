@@ -453,6 +453,24 @@ class MLService {
     if (!_canRunMLFunction(function: "Indexing")) return;
     if (mode == MLMode.enteGallery && !isLocalGalleryMode) {
       await _waitForOwnedRemoteHydrationIfRunning();
+      if (localSettings.remoteFetchEnabled) {
+        try {
+          final clipSummary = await hydratePendingRemoteClipMLData(
+            mlDataDB: _dbForMode(mode),
+          );
+          if (clipSummary.hydratedClips > 0) {
+            _logger.info(
+              "Hydrated ${clipSummary.hydratedClips} remote CLIP embeddings before indexing",
+            );
+          }
+        } catch (e, s) {
+          _logger.warning(
+            "Pre-indexing remote CLIP hydration failed, continuing",
+            e,
+            s,
+          );
+        }
+      }
     }
     if (!_canRunMLFunction(function: "Indexing")) return;
 

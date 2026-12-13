@@ -1,37 +1,32 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     sync::Mutex,
 };
 
-use html_escape::decode_html_entities;
 use once_cell::sync::Lazy;
-use plsfix::fix_text;
-use regex::Regex;
+use serde::Deserialize;
 
 use crate::ml::error::{MlError, MlResult};
 
-const CLIP_TEXT_TOKEN_COUNT: usize = 77;
-const BPE_MERGES_END_EXCLUSIVE: usize = 49152 - 256 - 2 + 1;
-
-static TOKEN_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        // Keep this aligned with MobileCLIP's Python tokenizer path
-        // (open_clip SimpleTokenizer), including Unicode token classes.
-        r"(?i)<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+",
-    )
-    .expect("valid clip tokenizer regex")
-});
-
-static WHITESPACE_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\s+").expect("valid whitespace regex"));
+const BOS_TOKEN_ID: i32 = 2;
+const EOS_TOKEN_ID: i32 = 1;
+const QUERY_PREFIX: &str = "task: search result | query: ";
 
 struct TokenizerState {
     vocab_path: String,
-    tokenizer: ClipTextTokenizer,
+    tokenizer: Gemma2Tokenizer,
 }
 
 static TOKENIZER_STATE: Lazy<Mutex<Option<TokenizerState>>> = Lazy::new(|| Mutex::new(None));
+
+pub fn format_search_query(query: &str) -> String {
+    if query.starts_with("task:") {
+        query.to_string()
+    } else {
+        format!("{QUERY_PREFIX}{query}")
+    }
+}
 
 pub fn tokenize_clip_text(text: &str, vocab_path: &str) -> MlResult<Vec<i32>> {
     let mut state = match TOKENIZER_STATE.lock() {
@@ -49,7 +44,7 @@ pub fn tokenize_clip_text(text: &str, vocab_path: &str) -> MlResult<Vec<i32>> {
     };
 
     if needs_reload {
-        let tokenizer = ClipTextTokenizer::from_vocab_path(vocab_path)?;
+        let tokenizer = Gemma2Tokenizer::from_tokenizer_json_path(vocab_path)?;
         *state = Some(TokenizerState {
             vocab_path: vocab_path.to_string(),
             tokenizer,
@@ -58,325 +53,159 @@ pub fn tokenize_clip_text(text: &str, vocab_path: &str) -> MlResult<Vec<i32>> {
 
     let tokenizer = state
         .as_mut()
-        .ok_or_else(|| MlError::Runtime("clip tokenizer state unavailable".to_string()))?;
+        .ok_or_else(|| MlError::Runtime("gemma2 tokenizer state unavailable".to_string()))?;
     tokenizer.tokenizer.tokenize(text)
 }
 
-struct ClipTextTokenizer {
-    byte_encoder: HashMap<u8, String>,
-    encoder: HashMap<String, i32>,
-    bpe_ranks: HashMap<(String, String), usize>,
-    cache: HashMap<String, String>,
-    sot: i32,
-    eot: i32,
+#[derive(Deserialize)]
+struct TokenizerJson {
+    model: TokenizerModelJson,
 }
 
-impl ClipTextTokenizer {
-    fn from_vocab_path(vocab_path: &str) -> MlResult<Self> {
-        let vocabulary = fs::read_to_string(vocab_path)
-            .map_err(|e| MlError::Runtime(format!("failed to read clip vocab file: {e}")))?;
-        Self::from_vocabulary(&vocabulary)
+#[derive(Deserialize)]
+struct TokenizerModelJson {
+    vocab: HashMap<String, i32>,
+    merges: Vec<(String, String)>,
+}
+
+struct Gemma2Tokenizer {
+    vocab: HashMap<String, i32>,
+    merges: HashMap<(String, String), usize>,
+    cache: HashMap<String, Vec<i32>>,
+    unk_id: i32,
+}
+
+impl Gemma2Tokenizer {
+    fn from_tokenizer_json_path(path: &str) -> MlResult<Self> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| MlError::Runtime(format!("failed to read gemma2 tokenizer.json: {e}")))?;
+        Self::from_json_str(&raw)
     }
 
-    fn from_vocabulary(vocabulary: &str) -> MlResult<Self> {
-        let (byte_encoder, byte_encoder_values) = bytes_to_unicode()?;
+    fn from_json_str(raw: &str) -> MlResult<Self> {
+        let parsed: TokenizerJson = serde_json::from_str(raw)
+            .map_err(|e| MlError::Runtime(format!("invalid gemma2 tokenizer.json: {e}")))?;
 
-        let split = vocabulary.split('\n').collect::<Vec<_>>();
-        if split.len() < BPE_MERGES_END_EXCLUSIVE {
-            return Err(MlError::Runtime(format!(
-                "invalid clip vocab: expected at least {BPE_MERGES_END_EXCLUSIVE} lines, got {}",
-                split.len()
-            )));
-        }
-        let merges_slice = &split[1..BPE_MERGES_END_EXCLUSIVE];
-
-        let mut merges = Vec::<(String, String)>::new();
-        for merge in merges_slice {
-            let mut parts = merge.split_whitespace();
-            let Some(first) = parts.next() else {
-                continue;
-            };
-            let Some(second) = parts.next() else {
-                continue;
-            };
-            merges.push((first.to_string(), second.to_string()));
+        if parsed.model.vocab.is_empty() || parsed.model.merges.is_empty() {
+            return Err(MlError::Runtime(
+                "invalid gemma2 tokenizer.json: missing vocab or merges".to_string(),
+            ));
         }
 
-        let mut vocab = byte_encoder_values;
-        let with_suffix = vocab
-            .iter()
-            .map(|value| format!("{value}</w>"))
-            .collect::<Vec<_>>();
-        vocab.extend(with_suffix);
-        for (first, second) in &merges {
-            vocab.push(format!("{first}{second}"));
-        }
-        vocab.push("<|startoftext|>".to_string());
-        vocab.push("<|endoftext|>".to_string());
-
-        let encoder = vocab
-            .into_iter()
-            .enumerate()
-            .map(|(index, token)| (token, index as i32))
-            .collect::<HashMap<_, _>>();
-
-        let mut bpe_ranks = HashMap::with_capacity(merges.len());
-        for (index, merge) in merges.into_iter().enumerate() {
-            bpe_ranks.insert(merge, index);
+        let mut merges = HashMap::with_capacity(parsed.model.merges.len());
+        for (rank, pair) in parsed.model.merges.into_iter().enumerate() {
+            merges.insert(pair, rank);
         }
 
-        let sot = *encoder
-            .get("<|startoftext|>")
-            .ok_or_else(|| MlError::Runtime("missing start token in vocab".to_string()))?;
-        let eot = *encoder
-            .get("<|endoftext|>")
-            .ok_or_else(|| MlError::Runtime("missing end token in vocab".to_string()))?;
-
-        let cache = HashMap::from([
-            ("<|startoftext|>".to_string(), "<|startoftext|>".to_string()),
-            ("<|endoftext|>".to_string(), "<|endoftext|>".to_string()),
-        ]);
+        let unk_id = *parsed.model.vocab.get("<unk>").unwrap_or(&3);
 
         Ok(Self {
-            byte_encoder,
-            encoder,
-            bpe_ranks,
-            cache,
-            sot,
-            eot,
+            vocab: parsed.model.vocab,
+            merges,
+            cache: HashMap::new(),
+            unk_id,
         })
     }
 
     fn tokenize(&mut self, text: &str) -> MlResult<Vec<i32>> {
-        let encoded = self.encode(text)?;
-        let max_text_tokens = CLIP_TEXT_TOKEN_COUNT - 2;
-        let truncated_len = encoded.len().min(max_text_tokens);
-
-        let mut tokens = Vec::with_capacity(CLIP_TEXT_TOKEN_COUNT);
-        tokens.push(self.sot);
-        tokens.extend_from_slice(&encoded[..truncated_len]);
-        tokens.push(self.eot);
-        while tokens.len() < CLIP_TEXT_TOKEN_COUNT {
-            tokens.push(0);
-        }
-        Ok(tokens)
-    }
-
-    fn encode(&mut self, text: &str) -> MlResult<Vec<i32>> {
-        let mut bpe_tokens = Vec::<i32>::new();
-        let clean_text = whitespace_clean(&basic_clean(text)).to_lowercase();
-        for matched in TOKEN_PATTERN.find_iter(&clean_text) {
-            let mut token = String::new();
-            for byte in matched.as_str().as_bytes() {
-                let value = self.byte_encoder.get(byte).ok_or_else(|| {
-                    MlError::Runtime(format!("missing byte encoding for byte {byte}"))
-                })?;
-                token.push_str(value);
-            }
-
-            let bpe = self.bpe(&token);
-            for bpe_token in bpe.split(' ') {
-                let token_id = self.encoder.get(bpe_token).ok_or_else(|| {
-                    MlError::Runtime(format!("missing BPE token in encoder: {bpe_token}"))
-                })?;
-                bpe_tokens.push(*token_id);
+        let mut ids = Vec::new();
+        ids.push(BOS_TOKEN_ID);
+        if !text.is_empty() {
+            if let Some(cached) = self.cache.get(text) {
+                ids.extend_from_slice(cached);
+            } else {
+                let encoded = self.encode_bpe(text);
+                if self.cache.len() > 1024 {
+                    self.cache.clear();
+                }
+                self.cache.insert(text.to_string(), encoded.clone());
+                ids.extend(encoded);
             }
         }
-        Ok(bpe_tokens)
+        ids.push(EOS_TOKEN_ID);
+        Ok(ids)
     }
 
-    fn bpe(&mut self, token: &str) -> String {
-        if let Some(cached) = self.cache.get(token) {
-            return cached.clone();
+    fn encode_bpe(&self, text: &str) -> Vec<i32> {
+        let normalized = text.replace(' ', "\u{2581}");
+        let mut symbols: Vec<String> = Vec::with_capacity(normalized.len());
+        let mut buf = [0u8; 4];
+
+        for ch in normalized.chars() {
+            let s = ch.encode_utf8(&mut buf);
+            if self.vocab.contains_key(s) {
+                symbols.push(s.to_string());
+            } else {
+                for &b in s.as_bytes() {
+                    symbols.push(format!("<0x{b:02X}>"));
+                }
+            }
         }
 
-        let mut word = token.chars().map(|ch| ch.to_string()).collect::<Vec<_>>();
-        if word.is_empty() {
-            return String::new();
-        }
-        let last = word.len() - 1;
-        word[last] = format!("{}{}", word[last], "</w>");
+        while symbols.len() > 1 {
+            let mut best_rank: Option<usize> = None;
+            let mut best_pair: Option<(String, String)> = None;
 
-        let mut pairs = get_pairs(&word);
-        if pairs.is_empty() {
-            return format!("{token}</w>");
-        }
-
-        loop {
-            let mut bigram = pairs[0].clone();
-            for pair in &pairs {
-                let rank1 = self.bpe_ranks.get(pair).copied().unwrap_or(usize::MAX);
-                let rank2 = self.bpe_ranks.get(&bigram).copied().unwrap_or(usize::MAX);
-                if rank1 < rank2 {
-                    bigram = pair.clone();
+            for i in 0..symbols.len() - 1 {
+                let key = (symbols[i].clone(), symbols[i + 1].clone());
+                if let Some(&rank) = self.merges.get(&key)
+                    && best_rank.is_none_or(|r| rank < r)
+                {
+                    best_rank = Some(rank);
+                    best_pair = Some(key);
                 }
             }
 
-            if !self.bpe_ranks.contains_key(&bigram) {
+            let Some((first, second)) = best_pair else {
                 break;
-            }
+            };
 
-            let first = &bigram.0;
-            let second = &bigram.1;
-            let mut new_word = Vec::<String>::new();
-            let mut i = 0usize;
-            while i < word.len() {
-                let j = index_of(&word[i..], first);
-                let Some(j) = j else {
-                    new_word.extend(word[i..].iter().cloned());
-                    break;
-                };
-
-                new_word.extend(word[i..(i + j)].iter().cloned());
-                i += j;
-
-                if word[i] == *first && i < word.len() - 1 && word[i + 1] == *second {
-                    new_word.push(format!("{first}{second}"));
+            let mut next_symbols = Vec::with_capacity(symbols.len());
+            let mut i = 0;
+            while i < symbols.len() {
+                if i + 1 < symbols.len() && symbols[i] == first && symbols[i + 1] == second {
+                    let mut merged = String::with_capacity(first.len() + second.len());
+                    merged.push_str(&first);
+                    merged.push_str(&second);
+                    next_symbols.push(merged);
                     i += 2;
                 } else {
-                    new_word.push(word[i].clone());
+                    next_symbols.push(symbols[i].clone());
                     i += 1;
                 }
             }
-
-            word = new_word;
-            if word.len() == 1 {
-                break;
-            }
-            pairs = get_pairs(&word);
+            symbols = next_symbols;
         }
 
-        let word_str = word.join(" ");
-        self.cache.insert(token.to_string(), word_str.clone());
-        word_str
+        symbols
+            .into_iter()
+            .map(|sym| *self.vocab.get(&sym).unwrap_or(&self.unk_id))
+            .collect()
     }
-}
-
-fn basic_clean(text: &str) -> String {
-    let fixed = fix_text(text, None);
-    let decoded_once = decode_html_entities(&fixed).to_string();
-    let decoded_twice = decode_html_entities(&decoded_once).to_string();
-    decoded_twice.trim().to_string()
-}
-
-fn whitespace_clean(text: &str) -> String {
-    let replaced = WHITESPACE_PATTERN.replace_all(text, " ");
-    replaced.trim().to_string()
-}
-
-fn get_pairs(word: &[String]) -> Vec<(String, String)> {
-    if word.len() < 2 {
-        return Vec::new();
-    }
-    let mut seen = HashSet::<(String, String)>::new();
-    let mut pairs = Vec::<(String, String)>::new();
-    let mut previous = word[0].clone();
-    for current in word.iter().skip(1) {
-        let pair = (previous.clone(), current.clone());
-        if seen.insert(pair.clone()) {
-            pairs.push(pair);
-        }
-        previous = current.clone();
-    }
-    pairs
-}
-
-fn index_of(values: &[String], needle: &str) -> Option<usize> {
-    values.iter().position(|value| value == needle)
-}
-
-fn bytes_to_unicode() -> MlResult<(HashMap<u8, String>, Vec<String>)> {
-    let mut bs = Vec::<u32>::new();
-    for code in b'!'..=b'~' {
-        bs.push(code as u32);
-    }
-    for code in ('¡' as u32)..=('¬' as u32) {
-        bs.push(code);
-    }
-    for code in ('®' as u32)..=('ÿ' as u32) {
-        bs.push(code);
-    }
-
-    let mut cs = bs.clone();
-    let mut n = 0u32;
-    for b in 0u32..256u32 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-
-    let mut ds = Vec::<String>::with_capacity(cs.len());
-    for code in cs {
-        let ch = char::from_u32(code).ok_or_else(|| {
-            MlError::Runtime(format!(
-                "invalid unicode scalar generated for byte map: {code}"
-            ))
-        })?;
-        ds.push(ch.to_string());
-    }
-
-    let mut byte_encoder = HashMap::<u8, String>::new();
-    for (index, byte_value) in bs.iter().enumerate() {
-        let key = *byte_value as u8;
-        byte_encoder.insert(key, ds[index].clone());
-    }
-
-    Ok((byte_encoder, ds))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipTextTokenizer, TOKEN_PATTERN, basic_clean, whitespace_clean};
-
-    fn cleaned_tokens(text: &str) -> Vec<String> {
-        let clean_text = whitespace_clean(&basic_clean(text)).to_lowercase();
-        TOKEN_PATTERN
-            .find_iter(&clean_text)
-            .map(|matched| matched.as_str().to_string())
-            .collect()
-    }
+    use super::{Gemma2Tokenizer, format_search_query};
 
     #[test]
-    fn basic_clean_matches_ftfy_style_repairs() {
-        assert_eq!(basic_clean(" âœ” No problems "), "✔ No problems");
-        assert_eq!(basic_clean("Tom &amp;amp; Jerry"), "Tom & Jerry");
-    }
-
-    #[test]
-    fn token_pattern_matches_mobileclip_python_behavior() {
+    fn formats_search_query_once() {
         assert_eq!(
-            cleaned_tokens("İstanbul"),
-            vec![
-                "i".to_string(),
-                "\u{307}".to_string(),
-                "stanbul".to_string(),
-            ],
+            format_search_query("A temple"),
+            "task: search result | query: A temple"
         );
-        assert_eq!(cleaned_tokens("ſtyle"), vec!["ſtyle".to_string()]);
-        assert_eq!(cleaned_tokens("Kelvin"), vec!["kelvin".to_string()]);
         assert_eq!(
-            cleaned_tokens("1234"),
-            vec![
-                "1".to_string(),
-                "2".to_string(),
-                "3".to_string(),
-                "4".to_string(),
-            ],
+            format_search_query("task: search result | query: A temple"),
+            "task: search result | query: A temple"
         );
     }
 
     #[test]
-    fn rejects_incomplete_bpe_vocabulary_file() {
-        let truncated_vocab = "#version: 0.2\na b";
-        let err = match ClipTextTokenizer::from_vocabulary(truncated_vocab) {
-            Ok(_) => panic!("expected incomplete vocab to fail"),
+    fn rejects_invalid_tokenizer_json() {
+        let err = match Gemma2Tokenizer::from_json_str("{}") {
+            Ok(_) => panic!("expected invalid tokenizer.json to fail"),
             Err(err) => err,
         };
-        assert!(
-            err.to_string().contains("invalid clip vocab"),
-            "unexpected error: {err}",
-        );
+        assert!(err.to_string().contains("invalid gemma2 tokenizer.json"));
     }
 }

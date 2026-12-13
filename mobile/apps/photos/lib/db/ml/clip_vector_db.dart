@@ -13,7 +13,7 @@ import "package:synchronized/synchronized.dart";
 
 class ClipVectorDB {
   static final Logger _logger = Logger("ClipVectorDB");
-  static const int embeddingDimensions = 512;
+  static const int embeddingDimensions = 768;
   static const int embeddingBytesLength = embeddingDimensions * 4;
 
   final String _databaseName;
@@ -26,12 +26,12 @@ class ClipVectorDB {
   // Singleton pattern
   ClipVectorDB._privateConstructor(this._databaseName, this._migrationKey);
   static final instance = ClipVectorDB._privateConstructor(
-    "ente.ml.vectordb.clip.usearch",
-    "clip_vectordb_migration",
+    "ente.ml.vectordb.clip_v2.usearch",
+    "clip_vectordb_migration_v2",
   );
   static final localGalleryInstance = ClipVectorDB._privateConstructor(
-    "ente.ml.offline.vectordb.clip.usearch",
-    "clip_vectordb_migration_offline",
+    "ente.ml.offline.vectordb.clip_v2.usearch",
+    "clip_vectordb_migration_offline_v2",
   );
   factory ClipVectorDB() => instance;
 

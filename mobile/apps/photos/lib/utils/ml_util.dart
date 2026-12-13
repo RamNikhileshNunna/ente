@@ -343,11 +343,13 @@ Future<List<FileMLInstruction>> getLocalGalleryFilesForMlIndexing() async {
       faceIndexedFileIDs,
       faceMlVersion,
     );
-    final shouldRunClip = _shouldRunIndexingWithFileId(
-      localIntId,
-      clipIndexedFileIDs,
-      clipMlVersion,
-    );
+    final shouldRunClip =
+        isLocalClipImageGenerationEnabled &&
+        _shouldRunIndexingWithFileId(
+          localIntId,
+          clipIndexedFileIDs,
+          clipMlVersion,
+        );
     final shouldRunPets =
         petEnabled &&
         _shouldRunIndexingWithFileId(
@@ -398,7 +400,16 @@ Stream<List<FileMLInstruction>> fetchEmbeddingsAndInstructions(
   for (final chunk in chunks) {
     if (!localSettings.remoteFetchEnabled) {
       _logger.warning("remoteFetchEnabled is false, skiping embedding fetch");
-      final batches = chunk.chunks(yieldSize);
+      final effectiveInstructions = <FileMLInstruction>[];
+      for (final instruction in chunk) {
+        if (!isLocalClipImageGenerationEnabled) {
+          instruction.shouldRunClip = false;
+        }
+        if (instruction.pendingML) {
+          effectiveInstructions.add(instruction);
+        }
+      }
+      final batches = effectiveInstructions.chunks(yieldSize);
       for (final batch in batches) {
         yield batch;
       }
@@ -409,6 +420,9 @@ Stream<List<FileMLInstruction>> fetchEmbeddingsAndInstructions(
       mlDataDB: mlDataDB,
     );
     for (final instruction in pendingInstructions) {
+      if (!isLocalClipImageGenerationEnabled) {
+        instruction.shouldRunClip = false;
+      }
       if (instruction.pendingML) {
         batchToYield.add(instruction);
         if (batchToYield.length == yieldSize) {
@@ -426,23 +440,19 @@ Stream<List<FileMLInstruction>> fetchEmbeddingsAndInstructions(
   }
 }
 
-Future<RemoteMLHydrationSummary> hydrateOwnedRemoteMLData({
+Future<RemoteMLHydrationSummary> _hydrateMatchedCandidates(
+  List<FileMLInstruction> candidates, {
   required MLDataDB mlDataDB,
   int? skipHydrationIfCandidateFileCountAtMost,
 }) async {
-  final candidateSplit = await _getOnlineFilesForMlIndexingCandidates();
-  final ownedCandidates = candidateSplit.matched.where((instruction) {
-    return instruction.file.isOwner &&
-        (instruction.shouldRunFaces || instruction.shouldRunClip);
-  }).toList();
-  if (ownedCandidates.isEmpty) {
+  if (candidates.isEmpty) {
     return const RemoteMLHydrationSummary();
   }
   if (skipHydrationIfCandidateFileCountAtMost != null &&
-      ownedCandidates.length <= skipHydrationIfCandidateFileCountAtMost) {
+      candidates.length <= skipHydrationIfCandidateFileCountAtMost) {
     return RemoteMLHydrationSummary(
-      candidateFiles: ownedCandidates.length,
-      remainingLocalMl: ownedCandidates.length,
+      candidateFiles: candidates.length,
+      remainingLocalMl: candidates.length,
       skippedDueToCandidateThreshold: true,
     );
   }
@@ -450,13 +460,9 @@ Future<RemoteMLHydrationSummary> hydrateOwnedRemoteMLData({
   int hydratedFaces = 0;
   int hydratedClips = 0;
   int remainingLocalMl = 0;
-  for (
-    int start = 0;
-    start < ownedCandidates.length;
-    start += embeddingFetchLimit
-  ) {
-    final end = math.min(start + embeddingFetchLimit, ownedCandidates.length);
-    final chunk = ownedCandidates.sublist(start, end);
+  for (int start = 0; start < candidates.length; start += embeddingFetchLimit) {
+    final end = math.min(start + embeddingFetchLimit, candidates.length);
+    final chunk = candidates.sublist(start, end);
     final facePendingBefore = chunk.where((i) => i.shouldRunFaces).length;
     final clipPendingBefore = chunk.where((i) => i.shouldRunClip).length;
     final pendingAfterHydration = await hydrateRemoteMLDataForInstructions(
@@ -473,11 +479,40 @@ Future<RemoteMLHydrationSummary> hydrateOwnedRemoteMLData({
   }
 
   return RemoteMLHydrationSummary(
-    candidateFiles: ownedCandidates.length,
+    candidateFiles: candidates.length,
     hydratedFaces: hydratedFaces,
     hydratedClips: hydratedClips,
     remainingLocalMl: remainingLocalMl,
   );
+}
+
+Future<RemoteMLHydrationSummary> hydrateOwnedRemoteMLData({
+  required MLDataDB mlDataDB,
+  int? skipHydrationIfCandidateFileCountAtMost,
+}) async {
+  final candidateSplit = await _getOnlineFilesForMlIndexingCandidates();
+  final ownedCandidates = candidateSplit.matched.where((instruction) {
+    return instruction.file.isOwner &&
+        (instruction.shouldRunFaces || instruction.shouldRunClip);
+  }).toList();
+  return _hydrateMatchedCandidates(
+    ownedCandidates,
+    mlDataDB: mlDataDB,
+    skipHydrationIfCandidateFileCountAtMost:
+        skipHydrationIfCandidateFileCountAtMost,
+  );
+}
+
+/// Hydrate remote CLIP vectors for all matched files (including shared files
+/// and files whose face work already completed) before local face downloads.
+Future<RemoteMLHydrationSummary> hydratePendingRemoteClipMLData({
+  required MLDataDB mlDataDB,
+}) async {
+  final candidateSplit = await _getOnlineFilesForMlIndexingCandidates();
+  final clipCandidates = candidateSplit.matched
+      .where((instruction) => instruction.shouldRunClip)
+      .toList();
+  return _hydrateMatchedCandidates(clipCandidates, mlDataDB: mlDataDB);
 }
 
 bool _isRecoverableMlFetchForbidden(Object error) =>
@@ -860,6 +895,7 @@ Future<MLResult> analyzeImageRust(Map args) async {
     final String? faceEmbeddingModelPath =
         args["faceEmbeddingModelPath"] as String?;
     final String? clipImageModelPath = args["clipImageModelPath"] as String?;
+    final String? clipTextModelPath = args["clipTextModelPath"] as String?;
     final String? petFaceDetectionModelPath =
         args["petFaceDetectionModelPath"] as String?;
     final String? petFaceEmbeddingDogModelPath =
@@ -921,7 +957,7 @@ Future<MLResult> analyzeImageRust(Map args) async {
       faceDetection: faceDetectionModelPath ?? "",
       faceEmbedding: faceEmbeddingModelPath ?? "",
       clipImage: clipImageModelPath ?? "",
-      clipText: "",
+      clipText: clipTextModelPath ?? "",
       petFaceDetection: petFaceDetectionModelPath ?? "",
       petFaceEmbeddingDog: petFaceEmbeddingDogModelPath ?? "",
       petFaceEmbeddingCat: petFaceEmbeddingCatModelPath ?? "",

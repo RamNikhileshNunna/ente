@@ -92,7 +92,7 @@ class SelectionConfig {
 // ---------------------------------------------------------------------------
 
 class PhotoSelector {
-  static const clipSimilarImageThreshold = 0.80;
+  static const clipSimilarImageThreshold = 0.85;
   static const minimumMemoryTimeGap = Duration(minutes: 10);
 
   // -----------------------------------------------------------------------

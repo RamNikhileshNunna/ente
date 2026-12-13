@@ -1,4 +1,5 @@
 import "package:ente_pure_utils/ente_pure_utils.dart";
+import "package:photos/db/ml/clip_vector_db.dart";
 import "package:photos/models/ml/face/face.dart";
 
 const _faceKey = 'face';
@@ -72,14 +73,21 @@ class FileDataEntity {
         )
       : null;
 
-  RemoteClipEmbedding? getClipEmbeddingIfCompatible(int minClipMlVersion) {
+  RemoteClipEmbedding? getClipEmbeddingIfCompatible(int expectedClipMlVersion) {
     final clipData = remoteRawData[_clipKey];
-    if (clipData == null) return null;
+    if (clipData is! Map<String, dynamic>) return null;
 
-    final clipEmbedding = RemoteClipEmbedding.fromJson(
-      clipData as Map<String, dynamic>,
-    );
-    return clipEmbedding.version >= minClipMlVersion ? clipEmbedding : null;
+    try {
+      final clipEmbedding = RemoteClipEmbedding.fromJson(clipData);
+      if (clipEmbedding.version != expectedClipMlVersion ||
+          clipEmbedding.embedding.length != ClipVectorDB.embeddingDimensions ||
+          !clipEmbedding.embedding.every((v) => v.isFinite)) {
+        return null;
+      }
+      return clipEmbedding;
+    } catch (_) {
+      return null;
+    }
   }
 }
 

@@ -7,13 +7,10 @@ import "package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart"
 import "package:logging/logging.dart";
 import "package:photos/core/errors.dart";
 import "package:photos/models/ml/vector.dart";
-import "package:photos/service_locator.dart"
-    show flagService, isLocalGalleryMode;
 import "package:photos/services/machine_learning/ml_constants.dart";
 import "package:photos/services/machine_learning/ml_model_download_service.dart";
 import "package:photos/services/machine_learning/semantic_search/clip/clip_text_encoder.dart";
 import "package:photos/services/machine_learning/semantic_search/query_result.dart";
-import "package:photos/services/remote_assets_service.dart";
 import "package:photos/utils/isolate/isolate_operations.dart";
 import "package:photos/utils/isolate/super_isolate.dart";
 import "package:synchronized/synchronized.dart";
@@ -38,8 +35,6 @@ class MLComputer extends SuperIsolate {
 
   @override
   bool get shouldAutomaticDispose => false;
-
-  bool get _shouldUseRustMl => flagService.useRustForML || isLocalGalleryMode;
 
   // Singleton pattern
   MLComputer._privateConstructor();
@@ -78,33 +73,28 @@ class MLComputer extends SuperIsolate {
 
   Future<List<double>> runClipText(String query) async {
     try {
-      final useRustMl = _shouldUseRustMl;
-      await _ensureLoadedClipTextModel(useRustMl);
+      await _ensureLoadedClipTextModel(true);
       final modelPath = _clipTextModelPath;
       final vocabPath = _clipTextVocabPath;
-      if (useRustMl && (modelPath == null || modelPath.trim().isEmpty)) {
+      if (modelPath == null || modelPath.trim().isEmpty) {
         throw Exception(
           "RustMLMissingModelPath: Missing required model path: clipTextModelPath",
         );
       }
-      if (useRustMl && (vocabPath == null || vocabPath.trim().isEmpty)) {
+      if (vocabPath == null || vocabPath.trim().isEmpty) {
         throw Exception(
           "RustMLMissingModelPath: Missing required model path: clipTextVocabPath",
         );
       }
       final isolateResult = await runInIsolate(IsolateOperation.runClipText, {
         "text": query,
-        "useRustMl": useRustMl,
-        if (useRustMl) ...{
-          "clipTextModelPath": modelPath,
-          "clipTextVocabPath": vocabPath,
-          "preferCoreml": Platform.isIOS,
-          "preferNnapi": Platform.isAndroid,
-          "preferXnnpack": Platform.isAndroid,
-          "allowCpuFallback": true,
-        } else ...{
-          "address": ClipTextEncoder.instance.sessionAddress,
-        },
+        "useRustMl": true,
+        "clipTextModelPath": modelPath,
+        "clipTextVocabPath": vocabPath,
+        "preferCoreml": Platform.isIOS,
+        "preferNnapi": Platform.isAndroid,
+        "preferXnnpack": Platform.isAndroid,
+        "allowCpuFallback": true,
       });
       if (isolateResult is RustCorruptModelCacheDeletedException) {
         _clipTextModelPath = null;
@@ -151,13 +141,7 @@ class MLComputer extends SuperIsolate {
   Future<void> _ensureLoadedClipTextModel(bool useRustMl) async {
     return _initModelLock.synchronized(() async {
       try {
-        if (_clipTextVocabPath == null) {
-          final tokenizerRemotePath = ClipTextEncoder.instance.vocabRemotePath;
-          _clipTextVocabPath = await RemoteAssetsService.instance.getAssetPath(
-            tokenizerRemotePath,
-            expectedSha256: ClipTextEncoder.instance.vocabSha256,
-          );
-        }
+        _clipTextVocabPath ??= await ClipTextEncoder.instance.downloadTokenizer();
 
         if (useRustMl &&
             _clipTextVocabPath != null &&

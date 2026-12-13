@@ -3,6 +3,7 @@ import "dart:io" show Platform;
 
 import "package:flutter/foundation.dart" show debugPrint, kDebugMode;
 import "package:logging/logging.dart";
+import "package:photos/models/ml/ml_versions.dart";
 import "package:photos/service_locator.dart"
     show flagService, isLocalGalleryMode, localSettings;
 import 'package:photos/services/machine_learning/face_ml/face_detection/face_detection_service.dart';
@@ -12,6 +13,7 @@ import "package:photos/services/machine_learning/ml_models_overview.dart";
 import 'package:photos/services/machine_learning/ml_result.dart';
 import "package:photos/services/machine_learning/pet_ml/pet_model_services.dart";
 import "package:photos/services/machine_learning/semantic_search/clip/clip_image_encoder.dart";
+import "package:photos/services/machine_learning/semantic_search/clip/clip_text_encoder.dart";
 import "package:photos/services/remote_assets_service.dart";
 import "package:photos/utils/isolate/isolate_operations.dart";
 import "package:photos/utils/isolate/super_isolate.dart";
@@ -74,8 +76,10 @@ class MLIndexingIsolate extends SuperIsolate {
 
     try {
       final useRustMl = _shouldUseRustMl;
-      final rustRuntimeArgs = useRustMl
-          ? await _getCachedRustRuntimeArgs()
+      final bool runClip =
+          isLocalClipImageGenerationEnabled && instruction.shouldRunClip;
+      final rustRuntimeArgs = (useRustMl || runClip)
+          ? await _getCachedRustRuntimeArgs(includeFacesAndPets: useRustMl)
           : const <String, dynamic>{};
       _logger.info(
         "Analyzing image ${instruction.fileKey} via rust or legacy: ${useRustMl ? "RUST" : "LEGACY"}",
@@ -86,7 +90,7 @@ class MLIndexingIsolate extends SuperIsolate {
         "filePath": filePath,
         "useRustMl": useRustMl,
         "runFaces": instruction.shouldRunFaces,
-        "runClip": instruction.shouldRunClip,
+        "runClip": runClip,
         "runPets": useRustMl && instruction.shouldRunPets,
         ...rustRuntimeArgs,
         "faceDetectionAddress": FaceDetectionService.instance.sessionAddress,
@@ -182,16 +186,14 @@ class MLIndexingIsolate extends SuperIsolate {
       final faceDetectionLoaded = FaceDetectionService.instance.isInitialized;
       final faceEmbeddingLoaded = FaceEmbeddingService.instance.isInitialized;
       final facesModelsLoaded = faceDetectionLoaded && faceEmbeddingLoaded;
-      final clipModelsLoaded = ClipImageEncoder.instance.isInitialized;
 
       final shouldLoadFaces = instruction.shouldRunFaces && !facesModelsLoaded;
-      final shouldLoadClip = instruction.shouldRunClip && !clipModelsLoaded;
-      if (!shouldLoadFaces && !shouldLoadClip) {
+      if (!shouldLoadFaces) {
         return;
       }
 
       _logger.info(
-        'Loading models. faces: $shouldLoadFaces, clip: $shouldLoadClip',
+        'Loading legacy face models. faces: $shouldLoadFaces',
       );
       _loadedModelsCount++;
       _logger.info(
@@ -199,7 +201,7 @@ class MLIndexingIsolate extends SuperIsolate {
       );
       await MLIndexingIsolate.instance._loadModels(
         loadFaces: shouldLoadFaces,
-        loadClip: shouldLoadClip,
+        loadClip: false,
       );
       _logger.info('Models loaded');
     });
@@ -224,7 +226,7 @@ class MLIndexingIsolate extends SuperIsolate {
       modelNames.add(faceEmbedding.$1);
       modelPaths.add(faceEmbedding.$2);
     }
-    if (loadClip) {
+    if (loadClip && isLocalClipImageGenerationEnabled) {
       models.add(MLModels.clipImageEncoder);
       final clipImage = await ClipImageEncoder.instance.getModelNameAndPath();
       modelNames.add(clipImage.$1);
@@ -338,12 +340,23 @@ class MLIndexingIsolate extends SuperIsolate {
     }
   }
 
-  Future<Map<String, dynamic>> _buildRustRuntimeArgs() async {
-    final faceDetection = await FaceDetectionService.instance
-        .getModelNameAndPath();
-    final faceEmbedding = await FaceEmbeddingService.instance
-        .getModelNameAndPath();
-    final clipImage = await ClipImageEncoder.instance.getModelNameAndPath();
+  Future<Map<String, dynamic>> _buildRustRuntimeArgs({
+    bool includeFacesAndPets = true,
+  }) async {
+    String faceDetectionPath = "";
+    String faceEmbeddingPath = "";
+    if (includeFacesAndPets) {
+      faceDetectionPath =
+          (await FaceDetectionService.instance.getModelNameAndPath()).$2;
+      faceEmbeddingPath =
+          (await FaceEmbeddingService.instance.getModelNameAndPath()).$2;
+    }
+    final String clipImagePath = isLocalClipImageGenerationEnabled
+        ? (await ClipImageEncoder.instance.getModelNameAndPath()).$2
+        : "";
+    final String clipTextPath = isLocalClipImageGenerationEnabled
+        ? (await ClipTextEncoder.instance.getModelNameAndPath()).$2
+        : "";
 
     String petFaceDetectionPath = "";
     String petFaceEmbeddingDogPath = "";
@@ -352,7 +365,9 @@ class MLIndexingIsolate extends SuperIsolate {
     String petBodyEmbeddingDogPath = "";
     String petBodyEmbeddingCatPath = "";
 
-    if (flagService.petEnabled && localSettings.petRecognitionEnabled) {
+    if (includeFacesAndPets &&
+        flagService.petEnabled &&
+        localSettings.petRecognitionEnabled) {
       petFaceDetectionPath =
           (await PetFaceDetectionService.instance.getModelNameAndPath()).$2;
       petFaceEmbeddingDogPath =
@@ -368,9 +383,10 @@ class MLIndexingIsolate extends SuperIsolate {
     }
 
     return {
-      "faceDetectionModelPath": faceDetection.$2,
-      "faceEmbeddingModelPath": faceEmbedding.$2,
-      "clipImageModelPath": clipImage.$2,
+      "faceDetectionModelPath": faceDetectionPath,
+      "faceEmbeddingModelPath": faceEmbeddingPath,
+      "clipImageModelPath": clipImagePath,
+      "clipTextModelPath": clipTextPath,
       "petFaceDetectionModelPath": petFaceDetectionPath,
       "petFaceEmbeddingDogModelPath": petFaceEmbeddingDogPath,
       "petFaceEmbeddingCatModelPath": petFaceEmbeddingCatPath,
@@ -384,14 +400,20 @@ class MLIndexingIsolate extends SuperIsolate {
     };
   }
 
-  Future<Map<String, dynamic>> _getCachedRustRuntimeArgs() async {
+  Future<Map<String, dynamic>> _getCachedRustRuntimeArgs({
+    bool includeFacesAndPets = true,
+  }) async {
     final cachedArgs = _cachedRustRuntimeArgs;
-    if (cachedArgs != null) {
+    if (cachedArgs != null &&
+        (!includeFacesAndPets ||
+            (cachedArgs["faceDetectionModelPath"] as String? ?? "").isNotEmpty)) {
       return cachedArgs;
     }
-    final rustRuntimeArgs = await _buildRustRuntimeArgs();
+    final rustRuntimeArgs = await _buildRustRuntimeArgs(
+      includeFacesAndPets: includeFacesAndPets,
+    );
     final frozenArgs = Map<String, dynamic>.unmodifiable(rustRuntimeArgs);
-    _cachedRustRuntimeArgs ??= frozenArgs;
+    _cachedRustRuntimeArgs = frozenArgs;
     return _cachedRustRuntimeArgs!;
   }
 }

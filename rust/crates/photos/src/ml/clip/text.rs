@@ -6,39 +6,16 @@ use crate::ml::{
     types::ClipResult,
 };
 
-const CLIP_TEXT_TOKEN_COUNT: usize = 77;
-
 pub fn run_clip_text(runtime: &MlRuntimeView<'_>, token_ids: &[i32]) -> MlResult<ClipResult> {
-    if token_ids.len() != CLIP_TEXT_TOKEN_COUNT {
-        return Err(MlError::InvalidRequest(format!(
-            "clip text expects exactly {CLIP_TEXT_TOKEN_COUNT} tokens, got {}",
-            token_ids.len()
-        )));
+    if token_ids.is_empty() {
+        return Err(MlError::InvalidRequest(
+            "gemma2 text expects at least one token id".to_string(),
+        ));
     }
 
+    let ids_i64: Vec<i64> = token_ids.iter().map(|&id| id as i64).collect();
     let clip_text = runtime.clip_text_session()?;
-    let (shape, output) = onnx::run_i32_f32(
-        &clip_text,
-        token_ids.to_vec(),
-        [1, CLIP_TEXT_TOKEN_COUNT as i64],
-    )?;
-
-    let mut embedding = if shape.len() == 2 {
-        if shape[0] != 1 {
-            return Err(MlError::Postprocess(format!(
-                "unexpected CLIP text batch size in shape {:?}",
-                shape
-            )));
-        }
-        output
-    } else if shape.len() == 1 {
-        output
-    } else {
-        return Err(MlError::Postprocess(format!(
-            "unsupported CLIP text output shape {:?}",
-            shape
-        )));
-    };
+    let mut embedding = onnx::run_gemma2_model(&clip_text, ids_i64, Vec::new(), 0)?;
 
     normalize_embedding(&mut embedding);
     Ok(ClipResult { embedding })
@@ -49,11 +26,12 @@ pub fn run_clip_text_query(
     query: &str,
     vocab_path: &str,
 ) -> MlResult<ClipResult> {
-    let token_ids = tokenizer::tokenize_clip_text(query, vocab_path)?;
+    let formatted = tokenizer::format_search_query(query);
+    let token_ids = tokenizer::tokenize_clip_text(&formatted, vocab_path)?;
     run_clip_text(runtime, &token_ids)
 }
 
-fn normalize_embedding(embedding: &mut [f32]) {
+pub(crate) fn normalize_embedding(embedding: &mut [f32]) {
     let mut norm = 0.0f32;
     for value in embedding.iter() {
         norm += value * value;

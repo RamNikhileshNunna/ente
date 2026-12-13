@@ -72,7 +72,7 @@ class SmartMemoriesService {
   static const _clipSimilarImageThreshold =
       PhotoSelector.clipSimilarImageThreshold;
   static const _clipActivityQueryThreshold = 0.20;
-  static const _clipMemoryTypeQueryThreshold = 0.225;
+  static const _clipMemoryTypeQueryThreshold = 0.64;
   static const _minimumMemoryTimeGap = PhotoSelector.minimumMemoryTimeGap;
 
   static const yearsBefore = 30;

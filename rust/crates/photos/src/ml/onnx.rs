@@ -17,6 +17,14 @@ use crate::ml::{
 };
 
 pub fn build_session(model_path: &str, policy: &ExecutionProviderPolicy) -> MlResult<Session> {
+    build_session_with_threads(model_path, policy, 1)
+}
+
+pub fn build_session_with_threads(
+    model_path: &str,
+    policy: &ExecutionProviderPolicy,
+    intra_threads: usize,
+) -> MlResult<Session> {
     let primary_providers = providers_for_policy(policy, true);
     let mut attempts = vec![primary_providers];
 
@@ -42,7 +50,7 @@ pub fn build_session(model_path: &str, policy: &ExecutionProviderPolicy) -> MlRe
             continue;
         }
 
-        match build_session_with_providers(model_path, providers) {
+        match build_session_with_providers(model_path, providers, intra_threads) {
             Ok(session) => return Ok(session),
             Err(error) => errors.push(format!("{error}")),
         }
@@ -108,10 +116,11 @@ fn providers_for_policy(
 fn build_session_with_providers(
     model_path: &str,
     providers: Vec<ExecutionProviderDispatch>,
+    intra_threads: usize,
 ) -> MlResult<Session> {
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(1)?
+        .with_intra_threads(intra_threads.max(1))?
         .with_inter_threads(1)?;
 
     builder = builder.with_execution_providers(providers)?;
@@ -212,6 +221,70 @@ pub fn run_i32_f32<const N: usize>(
     let shape = tensor.shape().iter().map(|d| *d as i64).collect::<Vec<_>>();
     let data = tensor.iter().copied().collect::<Vec<_>>();
     Ok((shape, data))
+}
+
+pub fn run_gemma2_vision(
+    session: &Session,
+    pixel_values: Vec<f32>,
+    pixel_position_ids: Vec<i64>,
+    max_patches: usize,
+) -> MlResult<(usize, Vec<f32>)> {
+    let pv_tensor = Tensor::<f32>::from_array(([1usize, max_patches, 768], pixel_values))?;
+    let pos_tensor = Tensor::<i64>::from_array(([1usize, max_patches, 2], pixel_position_ids))?;
+    let outputs = session.run(ort::inputs![
+        "pixel_values" => pv_tensor,
+        "pixel_position_ids" => pos_tensor,
+    ]?)?;
+    let output = outputs
+        .get("image_features")
+        .or_else(|| outputs.iter().next().map(|(_, v)| v))
+        .ok_or_else(|| MlError::Ort("missing image_features output".to_string()))?;
+    let tensor = output.try_extract_tensor::<f32>()?;
+    let shape = tensor.shape();
+    if shape.len() != 2 || shape[1] != 512 {
+        return Err(MlError::Postprocess(format!(
+            "unexpected vision_encoder image_features shape {shape:?}"
+        )));
+    }
+    Ok((shape[0], tensor.iter().copied().collect::<Vec<_>>()))
+}
+
+pub fn run_gemma2_model(
+    session: &Session,
+    input_ids: Vec<i64>,
+    image_features: Vec<f32>,
+    num_image_tokens: usize,
+) -> MlResult<Vec<f32>> {
+    let seq_len = input_ids.len();
+    let attention_mask = vec![1i64; seq_len];
+    let ids_tensor = Tensor::<i64>::from_array(([1usize, seq_len], input_ids))?;
+    let mask_tensor = Tensor::<i64>::from_array(([1usize, seq_len], attention_mask))?;
+    let img_array = ndarray::Array2::from_shape_vec((num_image_tokens, 512), image_features)
+        .map_err(|e| MlError::Preprocess(format!("invalid image_features shape: {e}")))?;
+    let img_tensor = Tensor::<f32>::from_array(img_array)?;
+    let vid_tensor = Tensor::<f32>::from_array(ndarray::Array2::<f32>::zeros((0, 512)))?;
+    let aud_tensor = Tensor::<f32>::from_array(ndarray::Array2::<f32>::zeros((0, 512)))?;
+
+    let outputs = session.run(ort::inputs![
+        "input_ids" => ids_tensor,
+        "attention_mask" => mask_tensor,
+        "image_features" => img_tensor,
+        "video_features" => vid_tensor,
+        "audio_features" => aud_tensor,
+    ]?)?;
+
+    let output = outputs
+        .get("sentence_embedding")
+        .or_else(|| outputs.iter().last().map(|(_, v)| v))
+        .ok_or_else(|| MlError::Ort("missing sentence_embedding output".to_string()))?;
+    let tensor = output.try_extract_tensor::<f32>()?;
+    let shape = tensor.shape();
+    if shape != [1, 768] && shape != [768] {
+        return Err(MlError::Postprocess(format!(
+            "unexpected sentence_embedding shape {shape:?}"
+        )));
+    }
+    Ok(tensor.iter().copied().collect::<Vec<_>>())
 }
 
 #[cfg(test)]

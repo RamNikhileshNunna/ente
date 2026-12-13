@@ -119,6 +119,44 @@ class RemoteAssetsService {
     });
   }
 
+  Future<String> _getNamedLocalPath(String relativePath) async {
+    return (await getApplicationSupportDirectory()).path +
+        "/assets/" +
+        relativePath;
+  }
+
+  Future<bool> hasNamedAsset(String relativePath) async {
+    return _lockFor("named:$relativePath").synchronized(() async {
+      final path = await _getNamedLocalPath(relativePath);
+      return File(path).exists();
+    });
+  }
+
+  Future<String> getNamedAssetPath(
+    String remoteUrl, {
+    required String relativePath,
+    bool refetch = false,
+    String? expectedSha256,
+  }) async {
+    await cleanupOldModelsIfNeeded();
+    return _lockFor("named:$relativePath").synchronized(() async {
+      final path = await _getNamedLocalPath(relativePath);
+      final file = File(path);
+      if (await file.exists() && !refetch) {
+        _logger.info("Returning cached named asset for $relativePath");
+        return file.path;
+      }
+
+      final tempFile = File(_tempPath(path));
+      await tempFile.parent.create(recursive: true);
+      await _downloadFile(remoteUrl, tempFile.path);
+      await _validateDownloadedFileSha256(tempFile, remoteUrl, expectedSha256);
+      await _replaceFile(tempFile, file);
+      await _deleteResumeMetadata(tempFile.path);
+      return file.path;
+    });
+  }
+
   Future<String> _getLocalPath(String remotePath) async {
     return (await getApplicationSupportDirectory()).path +
         "/assets/" +
