@@ -5,7 +5,7 @@ import "package:logging/logging.dart";
 import "package:path/path.dart" as p;
 import "package:path_provider/path_provider.dart";
 import "package:photos/service_locator.dart"
-    show flagService, hasGrantedMLConsent, isLocalGalleryMode, localSettings;
+    show hasGrantedMLConsent, isLocalGalleryMode;
 import "package:photos/services/machine_learning/ml_exceptions.dart";
 import "package:photos/src/rust/api/ml_indexing_api.dart" as rust_ml;
 import "package:photos/utils/network_util.dart";

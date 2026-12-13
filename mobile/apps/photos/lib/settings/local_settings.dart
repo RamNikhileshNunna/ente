@@ -5,7 +5,6 @@ import 'package:photos/app_mode.dart';
 import 'package:photos/core/configuration.dart';
 import 'package:photos/core/constants.dart';
 import 'package:photos/ui/viewer/gallery/component/group/type.dart';
-import "package:photos/utils/ram_check_util.dart";
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum AlbumSortKey { albumName, newestPhoto, lastUpdated }
@@ -368,8 +367,6 @@ class LocalSettings {
   String get _mlLocalIndexingKey => isLocalGalleryMode
       ? _kLocalGalleryMLLocalIndexingEnabled
       : _kisMLLocalIndexingEnabled;
-
-  bool get _defaultMLLocalIndexingEnabled => false;
 
   bool get isMLLocalIndexingEnabled => false;
 
