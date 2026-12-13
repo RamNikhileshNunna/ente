@@ -1,17 +1,20 @@
 import { proxy, transfer } from "comlink";
 import { ensureLocalUser } from "ente-accounts/services/user";
 import { isDesktop } from "ente-base/app";
-import { blobCache } from "ente-base/blob-cache";
+import { blobCache, clearBlobCache } from "ente-base/blob-cache";
 import { ensureElectron } from "ente-base/electron";
+import { isHTTPErrorWithStatus } from "ente-base/http";
 import log from "ente-base/log";
+import type { CLIPRuntimeStatus } from "ente-base/types/ipc";
 import { ComlinkWorker } from "ente-base/worker/comlink-worker";
 import type { ProcessableUploadItem } from "ente-gallery/services/upload";
 import { createUtilityProcess } from "ente-gallery/utils/native-worker";
 import type { EnteFile } from "ente-media/file";
 import { FileType } from "ente-media/file-type";
 import { ensureMasterKeyFromSession } from "ente-new/photos/services/account-keys";
-import { throttled } from "ente-utils/promise";
+import { throttled, wait } from "ente-utils/promise";
 import pDebounce from "p-debounce";
+import { savedCollectionFiles, savedTrashItems } from "../photos-fdb";
 import { getRemoteFlag, updateRemoteFlag } from "../remote-store";
 import { setSearchPeople } from "../search";
 import {
@@ -27,6 +30,11 @@ import { regenerateFaceCrops } from "./crop";
 import { clearMLDB, savedFaceIndex, savedIndexCounts } from "./db";
 import { fileIDFromFaceID } from "./face";
 import {
+    fetchMLData,
+    putMLData,
+    stripEmbeddingsFromMLData,
+} from "./ml-data";
+import {
     _applyPersonSuggestionUpdates,
     filterNamedPeople,
     reconstructPeopleState,
@@ -34,13 +42,21 @@ import {
     type PeopleState,
     type PersonSuggestionUpdates,
 } from "./people";
-import { MLWorker } from "./worker";
+import { MLWorker, type MLWorkerActivity } from "./worker";
 import type { CLIPMatches } from "./worker-types";
 
 class MLState {
     isMLEnabled = false;
     comlinkWorker: Promise<ComlinkWorker<typeof MLWorker>> | undefined;
     isSyncing = false;
+    clearingProgress:
+        | {
+              processed: number;
+              total: number;
+              clearedCount: number;
+              failedCount: number;
+          }
+        | undefined;
     mlStatusListeners: (() => void)[] = [];
     mlStatusSnapshot: MLStatus | undefined;
     peopleStateListeners: (() => void)[] = [];
@@ -112,11 +128,173 @@ export const logoutML = async () => {
     );
     _state = new MLState();
     _didInitML = false;
+    setMLPausedAfterClear(false);
     await clearMLDB();
+};
+
+const clearLocalMLState = async () => {
+    await terminateMLWorker();
+    [..._state.faceCropObjectURLCache.values()].forEach((url) =>
+        URL.revokeObjectURL(url),
+    );
+    _state.faceCropObjectURLCache.clear();
+    _state.inFlightFaceCropRegens.clear();
+    setSearchPeople([]);
+    resetPeopleStateSnapshot();
+    await Promise.all([clearMLDB(), clearBlobCache("face-crops")]);
+};
+
+/**
+ * Delete all ML embeddings (`clip` and `face`) from both the remote Ente
+ * server (`mldata`) and local IndexedDB / caches. Optionally restarts a fresh
+ * full-resolution re-index afterwards.
+ */
+export const deleteAllEmbeddings = async (options?: {
+    reindexAfter?: boolean;
+}) => {
+    if (!_state.isMLEnabled) return;
+    if (_state.clearingProgress) return;
+
+    _state.isSyncing = false;
+    await clearLocalMLState();
+
+    const fileByID = new Map<number, EnteFile>();
+    for (const file of await savedCollectionFiles()) {
+        fileByID.set(file.id, file);
+    }
+    for (const item of await savedTrashItems()) {
+        fileByID.set(item.file.id, item.file);
+    }
+    const allFiles = [...fileByID.values()];
+    _state.clearingProgress = {
+        processed: 0,
+        total: allFiles.length,
+        clearedCount: 0,
+        failedCount: 0,
+    };
+    setMLPausedAfterClear(true);
+    triggerStatusUpdate();
+
+    try {
+        for (let offset = 0; offset < allFiles.length; offset += 800) {
+            const chunk = allFiles.slice(offset, offset + 800);
+            const remoteMaps = await Promise.all(
+                [0, 200, 400, 600].map(async (start) => {
+                    const batch = chunk.slice(start, start + 200);
+                    if (!batch.length) return [];
+                    const map = await fetchMLData(
+                        new Map(batch.map((f) => [f.id, f])),
+                    );
+                    return [...map.entries()];
+                }),
+            );
+
+            const toUpdate = remoteMaps
+                .flat()
+                .map(([fileID, data]) => ({
+                    file: fileByID.get(fileID)!,
+                    data,
+                    strippedResult: stripEmbeddingsFromMLData(data.raw),
+                }))
+                .filter((entry) => entry.file && entry.strippedResult.changed);
+
+            for (let u = 0; u < toUpdate.length; u += 12) {
+                await Promise.all(
+                    toUpdate
+                        .slice(u, u + 12)
+                        .map(async ({ file, data, strippedResult }) => {
+                            try {
+                                await putMLData(
+                                    file,
+                                    strippedResult.stripped,
+                                    data.updatedAt ?? 0,
+                                );
+                                if (_state.clearingProgress) {
+                                    _state.clearingProgress.clearedCount++;
+                                }
+                            } catch (e) {
+                                if (isHTTPErrorWithStatus(e, 403)) {
+                                    return;
+                                }
+                                if (isHTTPErrorWithStatus(e, 409)) {
+                                    try {
+                                        const fresh = await fetchMLData(
+                                            new Map([[file.id, file]]),
+                                        );
+                                        const latest = fresh.get(file.id);
+                                        if (latest) {
+                                            const retryStripped =
+                                                stripEmbeddingsFromMLData(
+                                                    latest.raw,
+                                                );
+                                            if (retryStripped.changed) {
+                                                await putMLData(
+                                                    file,
+                                                    retryStripped.stripped,
+                                                    latest.updatedAt ?? 0,
+                                                );
+                                                if (_state.clearingProgress) {
+                                                    _state.clearingProgress
+                                                        .clearedCount++;
+                                                }
+                                            }
+                                            return;
+                                        }
+                                    } catch {
+                                        // Fall through to failure count.
+                                    }
+                                }
+                                log.warn(
+                                    `Failed to clear server mldata for file ${file.id}`,
+                                    e,
+                                );
+                                if (_state.clearingProgress) {
+                                    _state.clearingProgress.failedCount++;
+                                }
+                            }
+                        }),
+                );
+                triggerStatusUpdate();
+            }
+
+            if (_state.clearingProgress) {
+                _state.clearingProgress.processed = Math.min(
+                    allFiles.length,
+                    offset + chunk.length,
+                );
+                triggerStatusUpdate();
+            }
+            await wait(0);
+        }
+    } finally {
+        _state.clearingProgress = undefined;
+    }
+
+    if (options?.reindexAfter) {
+        await reindexEntireLibrary();
+    } else {
+        await updateMLStatusSnapshot();
+    }
+};
+
+/**
+ * Reset local ML indexes (resuming if previously paused after clear) and run
+ * a fresh indexing/sync pass across the library.
+ */
+export const reindexEntireLibrary = async () => {
+    if (!_state.isMLEnabled) return;
+    if (_state.clearingProgress) return;
+    setMLPausedAfterClear(false);
+    _state.isSyncing = false;
+    await clearLocalMLState();
+    setInterimScheduledStatus();
+    await updateMLStatusSnapshot();
+    void mlSync("ml-sync");
 };
 
 export const isMLEnabled = () => _state.isMLEnabled;
 export const enableML = async () => {
+    setMLPausedAfterClear(false);
     await updateIsMLEnabledRemote(true);
     setIsMLEnabledLocal(true);
     _state.isMLEnabled = true;
@@ -126,6 +304,7 @@ export const enableML = async () => {
 };
 
 export const disableML = async () => {
+    setMLPausedAfterClear(false);
     await updateIsMLEnabledRemote(false);
     setIsMLEnabledLocal(false);
     _state.isMLEnabled = false;
@@ -134,6 +313,16 @@ export const disableML = async () => {
     triggerStatusUpdate();
     resetPeopleStateSnapshot();
 };
+
+const mlPausedAfterClearKey = "mlPausedAfterClear";
+
+const isMLPausedAfterClear = () =>
+    localStorage.getItem(mlPausedAfterClearKey) == "1";
+
+const setMLPausedAfterClear = (paused: boolean) =>
+    paused
+        ? localStorage.setItem(mlPausedAfterClearKey, "1")
+        : localStorage.removeItem(mlPausedAfterClearKey);
 
 const mlLocalKey = "mlEnabled";
 
@@ -160,6 +349,7 @@ export const pullMLStatus = async () => {
 
 export const mlSync = async (reason: ClusterFacesReason = "ml-sync") => {
     if (!_state.isMLEnabled) return;
+    if (_state.clearingProgress || isMLPausedAfterClear()) return;
     if (_state.isSyncing) return;
     _state.isSyncing = true;
 
@@ -208,6 +398,26 @@ export const indexNewUpload = (
     void worker().then((w) => w.onUpload(file, processableUploadItem));
 };
 
+export interface MLDetails {
+    nClipIndexed: number;
+    nFaceIndexed: number;
+    nPendingFiles: number;
+    nFailedFiles: number;
+    pausedAfterClear?: boolean;
+    clearing?: {
+        processed: number;
+        total: number;
+        clearedCount: number;
+        failedCount: number;
+    };
+    currentStage?: MLWorkerActivity["stage"] | "clustering" | "clearing_server";
+    currentItem?: string;
+    activeItemsCount?: number;
+    hydratingProcessed?: number;
+    hydratingTotal?: number;
+    runtime?: CLIPRuntimeStatus;
+}
+
 export type MLStatus =
     | { phase: "disabled" }
     | {
@@ -215,6 +425,7 @@ export type MLStatus =
           phaseFailed?: boolean;
           nSyncedFiles: number;
           nTotalFiles: number;
+          details?: MLDetails;
       };
 
 export const mlStatusSubscribe = (onChange: () => void): (() => void) => {
@@ -239,6 +450,11 @@ const triggerStatusUpdate = () => void updateMLStatusSnapshot();
 const updateMLStatusSnapshot = async () =>
     setMLStatusSnapshot(await getMLStatus());
 
+/** Trigger an immediate refresh of the ML status snapshot. */
+export const refreshMLStatus = () => {
+    if (_state.isMLEnabled) void updateMLStatusSnapshot();
+};
+
 const setMLStatusSnapshot = (snapshot: MLStatus) => {
     _state.mlStatusSnapshot = snapshot;
     _state.mlStatusListeners.forEach((l) => l());
@@ -247,24 +463,76 @@ const setMLStatusSnapshot = (snapshot: MLStatus) => {
 const getMLStatus = async (): Promise<MLStatus> => {
     if (!_state.isMLEnabled) return { phase: "disabled" };
 
+    if (_state.clearingProgress) {
+        const clearing = { ..._state.clearingProgress };
+        return {
+            phase: "indexing",
+            nSyncedFiles: clearing.processed,
+            nTotalFiles: clearing.total,
+            details: {
+                nClipIndexed: 0,
+                nFaceIndexed: 0,
+                nPendingFiles: 0,
+                nFailedFiles: clearing.failedCount,
+                clearing,
+                currentStage: "clearing_server",
+            },
+        };
+    }
+
+    if (isMLPausedAfterClear()) {
+        const { indexedCount, indexableCount, failedCount, clipCount, faceCount } =
+            await savedIndexCounts();
+        return {
+            phase: "done",
+            nSyncedFiles: indexedCount,
+            nTotalFiles: indexableCount + indexedCount,
+            details: {
+                nClipIndexed: clipCount,
+                nFaceIndexed: faceCount,
+                nPendingFiles: indexableCount,
+                nFailedFiles: failedCount,
+                pausedAfterClear: true,
+                currentStage: "idle",
+            },
+        };
+    }
+
     const w = await worker();
 
-    const clusteringProgress = await w.clusteringProgress;
+    const [
+        clusteringProgress,
+        state,
+        activity,
+        runtime,
+        { indexedCount, indexableCount, failedCount, clipCount, faceCount },
+    ] = await Promise.all([
+        w.clusteringProgress,
+        w.state,
+        w.activity,
+        w.getRuntimeStatus(),
+        savedIndexCounts(),
+    ]);
+
     if (clusteringProgress) {
         return {
             phase: "clustering",
             nSyncedFiles: clusteringProgress.completed,
             nTotalFiles: clusteringProgress.total,
+            details: {
+                nClipIndexed: clipCount,
+                nFaceIndexed: faceCount,
+                nPendingFiles: indexableCount,
+                nFailedFiles: failedCount,
+                currentStage: "clustering",
+                runtime,
+            },
         };
     }
-
-    const { indexedCount, indexableCount, failedCount } =
-        await savedIndexCounts();
 
     // Live uploads lack file-status rows, so worker state wins over counts.
     let phase: MLStatus["phase"];
     let phaseFailed = false;
-    const state = await w.state;
     if (state == "indexing" || state == "fetching") {
         phase = state;
     } else if (state == "init" || indexableCount > 0) {
@@ -279,6 +547,18 @@ const getMLStatus = async (): Promise<MLStatus> => {
         phaseFailed,
         nSyncedFiles: indexedCount,
         nTotalFiles: indexableCount + indexedCount,
+        details: {
+            nClipIndexed: clipCount,
+            nFaceIndexed: faceCount,
+            nPendingFiles: indexableCount,
+            nFailedFiles: failedCount,
+            currentStage: activity.stage,
+            currentItem: activity.currentItem,
+            activeItemsCount: activity.activeItemsCount,
+            hydratingProcessed: activity.hydratingProcessed,
+            hydratingTotal: activity.hydratingTotal,
+            runtime,
+        },
     };
 };
 
@@ -294,7 +574,7 @@ const setInterimScheduledStatus = () => {
     setMLStatusSnapshot({ phase: "scheduled", nSyncedFiles, nTotalFiles });
 };
 
-const workerDidUpdateStatus = throttled(updateMLStatusSnapshot, 2000);
+const workerDidUpdateStatus = throttled(updateMLStatusSnapshot, 500);
 
 export const peopleStateSubscribe = (onChange: () => void): (() => void) => {
     _state.peopleStateListeners.push(onChange);

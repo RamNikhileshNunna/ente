@@ -3,8 +3,10 @@ import {
     Box,
     Button,
     Checkbox,
+    Divider,
     FormControlLabel,
     FormGroup,
+    LinearProgress,
     Link,
     Stack,
     Typography,
@@ -24,8 +26,11 @@ import { RowCard } from "ente-base/components/v2/RowCard";
 import { useBaseContext } from "ente-base/context";
 import { useMLStatusSnapshot } from "ente-new/photos/components/utils/use-snapshot";
 import {
+    deleteAllEmbeddings,
     disableML,
     enableML,
+    refreshMLStatus,
+    reindexEntireLibrary,
     type MLStatus,
 } from "ente-new/photos/services/ml";
 import { openURL } from "ente-new/photos/utils/web";
@@ -250,10 +255,49 @@ interface ManageMLProps {
     onDisableML: () => void;
 }
 
+const DetailRow: React.FC<{
+    label: string;
+    value: React.ReactNode;
+    valueColor?: string;
+}> = ({ label, value, valueColor }) => (
+    <Box
+        sx={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "baseline",
+            gap: 2,
+        }}
+    >
+        <Typography variant="small" sx={{ color: "text.muted", flexShrink: 0 }}>
+            {label}
+        </Typography>
+        <Typography
+            variant="small"
+            sx={{
+                color: valueColor ?? "text.base",
+                textAlign: "right",
+                wordBreak: "break-word",
+                fontWeight: 500,
+            }}
+        >
+            {value}
+        </Typography>
+    </Box>
+);
+
 const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
     const { showMiniDialog } = useBaseContext();
+    const [busyAction, setBusyAction] = useState<
+        "reindex" | "clear" | "clear-reindex" | null
+    >(null);
 
-    const { phase, phaseFailed, nSyncedFiles, nTotalFiles } = mlStatus;
+    const { phase, phaseFailed, nSyncedFiles, nTotalFiles, details } = mlStatus;
+
+    useEffect(() => {
+        refreshMLStatus();
+        const timer = setInterval(() => refreshMLStatus(), 1000);
+        return () => clearInterval(timer);
+    }, []);
 
     let status: string;
     switch (phase) {
@@ -264,17 +308,67 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
             status = t("indexing_status_fetching");
             break;
         case "indexing":
-            status = t("indexing_status_running");
+            status = details?.clearing
+                ? "Clearing server & local embeddings"
+                : t("indexing_status_running");
             break;
         case "clustering":
             status = t("people");
             break;
         default:
-            status = phaseFailed ? t("error") : t("indexing_status_done");
+            status = details?.pausedAfterClear
+                ? "Cleared (paused)"
+                : phaseFailed
+                  ? t("error")
+                  : t("indexing_status_done");
             break;
     }
 
-    const processed = `${nTotalFiles ? Math.round((100 * nSyncedFiles) / nTotalFiles) : 100}%`;
+    const percent = nTotalFiles
+        ? Math.min(100, Math.round((100 * nSyncedFiles) / nTotalFiles))
+        : 100;
+    const processed = details?.clearing
+        ? `${percent}% (${details.clearing.processed.toLocaleString()} / ${details.clearing.total.toLocaleString()})`
+        : `${percent}% (${nSyncedFiles.toLocaleString()} / ${nTotalFiles.toLocaleString()})`;
+
+    const isClearing = Boolean(details?.clearing) || busyAction !== null;
+
+    const activityLabel = (() => {
+        if (details?.clearing) {
+            return `Cleared ${details.clearing.clearedCount.toLocaleString()} server files (${details.clearing.processed.toLocaleString()} / ${details.clearing.total.toLocaleString()})`;
+        }
+        switch (details?.currentStage) {
+            case "hydrating":
+                return details.hydratingTotal
+                    ? `Syncing server vectors (${(details.hydratingProcessed ?? 0).toLocaleString()} / ${details.hydratingTotal.toLocaleString()})`
+                    : "Checking server vectors";
+            case "downloading":
+                return "Downloading original photo";
+            case "indexing":
+                return "Indexing original image (Gemma 2 + faces)";
+            case "uploading":
+                return "Uploading encrypted vector to cloud";
+            case "clustering":
+                return "Clustering detected faces";
+            default:
+                return details?.pausedAfterClear
+                    ? "Paused after clear"
+                    : "Idle (up to date)";
+        }
+    })();
+
+    const runtime = details?.runtime;
+    const modelSummary = runtime?.model ?? "EmbeddingGemma 2 (FP32)";
+    const imageEngineSummary = runtime
+        ? `${runtime.visionDevice.toUpperCase()} · ${runtime.softTokens} tokens${
+              runtime.lastImageMs !== undefined ? ` · ${runtime.lastImageMs} ms` : ""
+          }`
+        : "FP32 (CUDA / CPU on first image)";
+    const textEngineSummary = runtime
+        ? `${runtime.textDevice.toUpperCase()}${
+              runtime.lastTextMs !== undefined ? ` · ${runtime.lastTextMs} ms` : ""
+          }`
+        : "FP32 (CUDA / CPU on search)";
 
     const confirmDisableML = () =>
         showMiniDialog({
@@ -287,13 +381,68 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
             },
         });
 
+    const runAction = async (
+        action: "reindex" | "clear" | "clear-reindex",
+        fn: () => Promise<void>,
+    ) => {
+        setBusyAction(action);
+        try {
+            await fn();
+        } finally {
+            setBusyAction(null);
+        }
+    };
+
+    const confirmReindex = () =>
+        showMiniDialog({
+            title: "Re-index entire library",
+            message:
+                "This clears local cached vectors and re-syncs your library from server mldata or full-resolution originals for any missing images.",
+            continue: {
+                text: "Re-index library",
+                color: "accent",
+                action: () => runAction("reindex", () => reindexEntireLibrary()),
+            },
+        });
+
+    const confirmDeleteAllAndReindex = () =>
+        showMiniDialog({
+            title: "Delete server & local embeddings and re-index",
+            message:
+                "This removes all semantic search and face embeddings from both your Ente server account (mldata) and this device, then immediately re-indexes every photo using full-resolution originals in FP32.",
+            continue: {
+                text: "Delete & re-index",
+                color: "critical",
+                action: () =>
+                    runAction("clear-reindex", () =>
+                        deleteAllEmbeddings({ reindexAfter: true }),
+                    ),
+            },
+        });
+
+    const confirmDeleteAllOnly = () =>
+        showMiniDialog({
+            title: "Delete server & local embeddings",
+            message:
+                "This removes all semantic search and face embeddings from both your Ente server account (mldata) and this device. Auto-indexing will pause until you click Re-index entire library.",
+            continue: {
+                text: "Delete embeddings",
+                color: "critical",
+                action: () =>
+                    runAction("clear", () =>
+                        deleteAllEmbeddings({ reindexAfter: false }),
+                    ),
+            },
+        });
+
     return (
-        <Stack sx={{ px: 2, py: 1, gap: 1 }}>
+        <Stack sx={{ px: 2, py: 1, gap: 1.5, pb: 3 }}>
             <RowCard
                 title={t("enabled")}
                 endIcon={
                     <EnteSwitch
                         checked
+                        disabled={isClearing}
                         onChange={confirmDisableML}
                         slotProps={{ input: { "aria-label": t("enabled") } }}
                     />
@@ -329,6 +478,162 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
                     </Typography>
                 }
             />
+            <Box sx={{ px: 1 }}>
+                <LinearProgress
+                    variant="determinate"
+                    value={percent}
+                    sx={{ borderRadius: 1 }}
+                />
+            </Box>
+
+            <Box
+                sx={{
+                    p: 2,
+                    borderRadius: 2,
+                    bgcolor: "fill.faint",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 1,
+                }}
+            >
+                <Typography variant="small" sx={{ fontWeight: 600 }}>
+                    Live Activity
+                </Typography>
+                <DetailRow label="Activity" value={activityLabel} />
+                {details?.currentItem && (
+                    <DetailRow
+                        label="Current photo"
+                        value={
+                            details.activeItemsCount &&
+                            details.activeItemsCount > 1
+                                ? `${details.currentItem} (+${details.activeItemsCount - 1} more)`
+                                : details.currentItem
+                        }
+                    />
+                )}
+            </Box>
+
+            {details && (
+                <>
+                    <Box
+                        sx={{
+                            p: 2,
+                            borderRadius: 2,
+                            bgcolor: "fill.faint",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 1,
+                        }}
+                    >
+                        <Typography variant="small" sx={{ fontWeight: 600 }}>
+                            Library Index
+                        </Typography>
+                        <DetailRow
+                            label="Searchable photos"
+                            value={details.nClipIndexed.toLocaleString()}
+                        />
+                        <DetailRow
+                            label="Face-indexed files"
+                            value={details.nFaceIndexed.toLocaleString()}
+                        />
+                        <DetailRow
+                            label="Remaining queue"
+                            value={details.nPendingFiles.toLocaleString()}
+                        />
+                        {details.nFailedFiles > 0 && (
+                            <DetailRow
+                                label="Failed / skipped"
+                                value={details.nFailedFiles.toLocaleString()}
+                                valueColor="warning.main"
+                            />
+                        )}
+                    </Box>
+
+                    <Box
+                        sx={{
+                            p: 2,
+                            borderRadius: 2,
+                            bgcolor: "fill.faint",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 1,
+                        }}
+                    >
+                        <Typography variant="small" sx={{ fontWeight: 600 }}>
+                            Engine & Sync
+                        </Typography>
+                        <DetailRow
+                            label="Model"
+                            value={modelSummary}
+                        />
+                        <DetailRow
+                            label="Image encoder"
+                            value={imageEngineSummary}
+                        />
+                        <DetailRow
+                            label="Query encoder"
+                            value={textEngineSummary}
+                        />
+                        <DetailRow
+                            label="Input source"
+                            value="Full-resolution originals (images & live photos)"
+                        />
+                        <DetailRow
+                            label="Cloud sync"
+                            value="Enabled (encrypted mldata)"
+                        />
+                    </Box>
+                </>
+            )}
+
+            <Box
+                sx={{
+                    p: 2,
+                    borderRadius: 2,
+                    bgcolor: "fill.faint",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 1,
+                }}
+            >
+                <Typography variant="small" sx={{ fontWeight: 600 }}>
+                    Index Management
+                </Typography>
+                {details?.pausedAfterClear && (
+                    <Typography variant="small" sx={{ color: "text.muted" }}>
+                        Indexing is paused after clearing embeddings. Start a
+                        re-index below when ready.
+                    </Typography>
+                )}
+                <Divider sx={{ my: 0.5 }} />
+                <Button
+                    size="small"
+                    variant="outlined"
+                    color="secondary"
+                    disabled={isClearing}
+                    onClick={confirmReindex}
+                >
+                    Re-index entire library
+                </Button>
+                <Button
+                    size="small"
+                    variant="outlined"
+                    color="critical"
+                    disabled={isClearing}
+                    onClick={confirmDeleteAllAndReindex}
+                >
+                    Delete all &amp; re-index library
+                </Button>
+                <Button
+                    size="small"
+                    variant="outlined"
+                    color="critical"
+                    disabled={isClearing}
+                    onClick={confirmDeleteAllOnly}
+                >
+                    Delete server &amp; local embeddings
+                </Button>
+            </Box>
         </Stack>
     );
 };

@@ -9,6 +9,8 @@ import { userPreferences } from "../stores/user-preferences";
 import { isDev } from "../utils/electron";
 
 export const setupAutoUpdater = (mainWindow: BrowserWindow) => {
+    // Custom ML builds must not be replaced with stock MobileCLIP builds.
+    if (process.env.ENTE_DISABLE_AUTO_UPDATE === "1") return;
     autoUpdater.logger = electronLog;
     autoUpdater.autoDownload = false;
     autoUpdater.disableWebInstaller = true;

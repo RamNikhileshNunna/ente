@@ -275,6 +275,24 @@ pub fn run_clip_text(req: RunClipTextRequest) -> AsyncTask<RunClipTextTask> {
     })
 }
 
+#[napi(object)]
+pub struct DecodedImageRgb {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Buffer,
+}
+
+#[napi]
+pub fn decode_image_rgb(image_bytes: Buffer) -> Result<DecodedImageRgb> {
+    let decoded = ente_ml::decode_image_rgb(image_bytes.as_ref())
+        .map_err(|error| Error::from_reason(error.to_string()))?;
+    Ok(DecodedImageRgb {
+        width: decoded.dimensions.width,
+        height: decoded.dimensions.height,
+        rgb: Buffer::from(decoded.rgb),
+    })
+}
+
 #[napi]
 pub fn tokenize_clip_text(text: String, vocab_path: String) -> Result<Vec<i32>> {
     shared_indexing::tokenize_clip_text(&text, &vocab_path)

@@ -139,8 +139,18 @@ export interface Electron {
 
 export type UtilityProcessType = "ml";
 
+export interface CLIPRuntimeStatus {
+    model: string;
+    textDevice: "cuda" | "cpu" | "loading";
+    visionDevice: "cuda" | "cpu" | "idle";
+    softTokens: number;
+    lastImageMs?: number;
+    lastTextMs?: number;
+}
+
 export interface ElectronMLWorker {
     fsStatMtime: (path: string) => Promise<number>;
+    getCLIPRuntimeStatus: () => Promise<CLIPRuntimeStatus>;
     analyzeImage: (
         request: MLWorkerAnalyzeImageRequest,
     ) => Promise<MLWorkerAnalyzeImageResult>;

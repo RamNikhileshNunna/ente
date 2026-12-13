@@ -75,7 +75,7 @@ const buildNapiAddon = async (appDir, platform, arch) => {
         "--release --strip --platform --no-js",
         "--dts index.d.ts",
         "--output-dir rust-bindings",
-        ...(platform == "linux" || arch != process.arch
+        ...(arch != process.arch
             ? [
                   `--target ${rustTriple(platform, arch)}`,
                   ...(platform == "linux" ? ["--use-napi-cross"] : []),

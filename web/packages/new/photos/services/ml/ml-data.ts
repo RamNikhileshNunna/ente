@@ -71,12 +71,14 @@ export const fetchMLData = async (
     ]);
 
     const result = new Map<number, RemoteMLData>();
-    for (const remoteFileData of remoteFileDatas) {
+    const decryptEntry = async (
+        remoteFileData: (typeof remoteFileDatas)[number],
+    ) => {
         const { fileID, updatedAt } = remoteFileData;
         const file = filesByID.get(fileID);
         if (!file) {
             log.warn(`Ignoring ML data for unknown file id ${fileID}`);
-            continue;
+            return;
         }
 
         try {
@@ -96,6 +98,12 @@ export const fetchMLData = async (
             // Omit corrupt remote data so indexing replaces it.
             log.warn(`Ignoring unparseable ML data for file id ${fileID}`, e);
         }
+    };
+    // Keep 8 decompressions/decrypts in flight instead of serializing round trips.
+    for (let offset = 0; offset < remoteFileDatas.length; offset += 8) {
+        await Promise.all(
+            remoteFileDatas.slice(offset, offset + 8).map(decryptEntry),
+        );
     }
     log.debug(() => `Fetched ML data for ${result.size} files`);
     return result;
@@ -111,6 +119,22 @@ const remoteMLDataFromJSONString = (
         ? (parseResult.data as ParsedRemoteMLData)
         : undefined;
     return { raw, parsed, updatedAt };
+};
+
+/**
+ * Remove local/server ML embeddings (`face` and `clip`) while preserving any
+ * unrelated top-level metadata keys on `raw`.
+ */
+export const stripEmbeddingsFromMLData = (
+    raw: RawRemoteMLData,
+): { stripped: RawRemoteMLData; changed: boolean } => {
+    const hasFace = "face" in raw && raw.face !== undefined;
+    const hasClip = "clip" in raw && raw.clip !== undefined;
+    if (!hasFace && !hasClip) {
+        return { stripped: raw, changed: false };
+    }
+    const { face: _face, clip: _clip, ...rest } = raw;
+    return { stripped: rest, changed: true };
 };
 
 export const putMLData = async (

@@ -33,3 +33,8 @@ pub(crate) fn decode_image(
         result => result.map_err(MlError::from),
     }
 }
+
+pub fn decode_image_rgb(bytes: &[u8]) -> MlResult<ente_image::DecodedImage> {
+    let image = decode_image_from_bytes(bytes)?;
+    Ok(image)
+}

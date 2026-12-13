@@ -3,6 +3,12 @@ export const clamp = (value: number, min: number, max: number) =>
 
 // ML callers use normalized embeddings, so this is cosine similarity there.
 // Keep Float32Array and the simple loop; this runs on hot paths.
+export const norm = (v: Float32Array) => {
+    let s = 0;
+    for (let i = 0; i < v.length; i++) s += v[i]! * v[i]!;
+    return Math.sqrt(s);
+};
+
 export const dotProduct = (v1: Float32Array, v2: Float32Array) => {
     if (v1.length != v2.length)
         throw new Error(`Length mismatch ${v1.length} ${v2.length}`);

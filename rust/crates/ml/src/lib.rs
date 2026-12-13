@@ -2,6 +2,7 @@ pub mod assets;
 mod clip;
 mod cv;
 mod decode;
+pub use decode::decode_image_rgb;
 mod diagnostics;
 pub mod error;
 pub mod face;

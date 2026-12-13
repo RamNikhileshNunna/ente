@@ -7,6 +7,7 @@ import { isHTTP4xxError, isHTTPErrorWithStatus } from "ente-base/http";
 import log from "ente-base/log";
 import { logUnhandledErrorsAndRejectionsInWorker } from "ente-base/log-web";
 import type {
+    CLIPRuntimeStatus,
     ElectronMLWorker,
     MLWorkerAnalyzeImageRequest,
     MLWorkerAnalyzeImageResult,
@@ -27,9 +28,12 @@ import {
 } from "./blob";
 import {
     _clipMatches,
-    clearCachedCLIPIndexes,
     clipIndexingVersion,
+    isCompatibleCLIPIndex,
+    upsertCachedCLIPIndexes,
+    warmCachedCLIPIndexes,
     type CLIPIndex,
+    type LocalCLIPIndex,
 } from "./clip";
 import {
     _clusterFaces,
@@ -39,8 +43,11 @@ import {
 } from "./cluster";
 import { saveFaceCropBlobs } from "./crop";
 import {
+    markFilesIndexableForMissingCLIP,
     markIndexingFailed,
     readNextIndexableFileIDs,
+    saveCLIPIndexes,
+    savedCLIPFileIDs,
     savedFaceIndexes,
     saveIndexes,
     updateAssumingLocalFiles,
@@ -67,13 +74,41 @@ interface IndexableItem {
     remoteMLData: RemoteMLData | undefined;
 }
 
+export interface MLWorkerActivity {
+    stage: "hydrating" | "downloading" | "indexing" | "uploading" | "idle";
+    currentItem?: string;
+    activeItemsCount: number;
+    hydratingProcessed?: number;
+    hydratingTotal?: number;
+}
+
+interface ActiveItemProgress {
+    title: string;
+    stage: "downloading" | "indexing" | "uploading";
+}
+
+const activeItemLabel = (file: EnteFile): string => {
+    const title = (file as { metadata?: { title?: unknown } }).metadata?.title;
+    return typeof title === "string" && title.trim().length > 0
+        ? title.trim()
+        : fileLogID(file);
+};
+
 export class MLWorker {
     public state: WorkerState = "init";
     public clusteringProgress: ClusteringProgress | undefined;
+    public activity: MLWorkerActivity = {
+        stage: "idle",
+        activeItemsCount: 0,
+    };
 
     private electron: ElectronMLWorker | undefined;
     private delegate: MLWorkerDelegate | undefined;
     private liveQ: IndexableItem[] = [];
+    private activeItems = new Map<number, ActiveItemProgress>();
+    private hydratingProgress:
+        | { processed: number; total: number }
+        | undefined;
     private idleTimeout: ReturnType<typeof setTimeout> | undefined;
     private idleDuration = idleDurationStart;
     private onNextIdles: {
@@ -81,6 +116,7 @@ export class MLWorker {
         reject: (e: Error) => void;
     }[] = [];
     private countSinceLastIdle = 0;
+    private lastRemoteCLIPSyncAt = 0;
 
     init(port: MessagePort, delegate: MLWorkerDelegate) {
         this.electron = wrap<ElectronMLWorker>(port);
@@ -88,6 +124,7 @@ export class MLWorker {
         port.addEventListener("close", () => this.electronPortDidClose(), {
             once: true,
         });
+        setTimeout(() => warmCachedCLIPIndexes(), 0);
     }
 
     private electronPortDidClose() {
@@ -102,6 +139,8 @@ export class MLWorker {
 
     index() {
         if (_blockingMLInitError) return Promise.resolve(0);
+        // Re-check server mldata on collection syncs so synced vectors appear promptly.
+        this.lastRemoteCLIPSyncAt = 0;
 
         const nextIdle = new Promise<number>((resolve, reject) =>
             this.onNextIdles.push({ resolve, reject }),
@@ -167,7 +206,10 @@ export class MLWorker {
                 items,
                 this.electron!,
                 this.delegate,
+                (file, stage) => this.setActiveItem(file, stage),
+                (fileID) => this.clearActiveItem(fileID),
             );
+            this.syncActivity(false);
             if (blockingInitError) {
                 this.suspendForMLInitError(blockingInitError);
                 return;
@@ -200,10 +242,60 @@ export class MLWorker {
             error,
         );
         this.liveQ = [];
+        this.activeItems.clear();
+        this.hydratingProgress = undefined;
+        this.syncActivity(false);
         this.state = "idle";
         this.idleTimeout = undefined;
         this.delegate?.workerDidUpdateStatus();
         this.resolvePendingIndexRequests();
+    }
+
+    /** Return active EmbeddingGemma 2 device, model precision, and latency metrics. */
+    async getRuntimeStatus(): Promise<CLIPRuntimeStatus | undefined> {
+        return this.electron?.getCLIPRuntimeStatus();
+    }
+
+    private syncActivity(notify = true) {
+        if (this.activeItems.size > 0) {
+            const items = [...this.activeItems.values()];
+            const first = items[items.length - 1]!;
+            this.activity = {
+                stage: first.stage,
+                currentItem: first.title,
+                activeItemsCount: items.length,
+            };
+        } else if (this.hydratingProgress) {
+            this.activity = {
+                stage: "hydrating",
+                activeItemsCount: 0,
+                hydratingProcessed: this.hydratingProgress.processed,
+                hydratingTotal: this.hydratingProgress.total,
+            };
+        } else {
+            this.activity = {
+                stage: "idle",
+                activeItemsCount: 0,
+            };
+        }
+        if (notify) this.delegate?.workerDidUpdateStatus();
+    }
+
+    private setActiveItem(
+        file: EnteFile,
+        stage: ActiveItemProgress["stage"],
+    ) {
+        this.activeItems.set(file.id, {
+            title: activeItemLabel(file),
+            stage,
+        });
+        this.syncActivity(true);
+    }
+
+    private clearActiveItem(fileID: number) {
+        if (this.activeItems.delete(fileID)) {
+            this.syncActivity(false);
+        }
     }
 
     private resolvePendingIndexRequests() {
@@ -219,6 +311,7 @@ export class MLWorker {
     }
 
     private async backfillQ() {
+        await this.hydrateRemoteCLIPIndexes();
         const fileByID = await syncWithLocalFilesAndGetFilesToIndex(200);
         if (!fileByID.size) return [];
 
@@ -234,6 +327,77 @@ export class MLWorker {
             processableUploadItem: undefined,
             remoteMLData: mlDataByID.get(id),
         }));
+    }
+
+    /** Make synced image vectors searchable before downloading photos for faces. */
+    private async hydrateRemoteCLIPIndexes() {
+        if (
+            !self.navigator.onLine ||
+            Date.now() - this.lastRemoteCLIPSyncAt < 300_000
+        ) {
+            return;
+        }
+        const files = new Map(
+            (await savedCollectionFiles()).map((f) => [f.id, f]),
+        );
+        await updateAssumingLocalFiles(
+            [...files.keys()],
+            await savedTrashItemFileIDs(),
+        );
+        const cached = new Set(await savedCLIPFileIDs());
+        const pending = [...files.values()].filter(
+            (file) => !cached.has(file.id),
+        );
+        this.state = "fetching";
+        this.hydratingProgress = { processed: 0, total: pending.length };
+        this.syncActivity(true);
+
+        for (let offset = 0; offset < pending.length; offset += 800) {
+            await Promise.all(
+                [0, 200, 400, 600].map(async (start) => {
+                    const batch = pending.slice(
+                        offset + start,
+                        offset + start + 200,
+                    );
+                    if (!batch.length) return;
+                    const remote = await fetchMLData(
+                        new Map(batch.map((f) => [f.id, f])),
+                    );
+                    const indexes = [...remote].flatMap(([fileID, data]) => {
+                        const clip = data.parsed?.clip;
+                        return isCompatibleCLIPIndex(clip)
+                            ? [{ fileID, embedding: clip.embedding }]
+                            : [];
+                    });
+                    if (indexes.length > 0) {
+                        await saveCLIPIndexes(indexes);
+                        upsertCachedCLIPIndexes(indexes);
+                        this.delegate?.workerDidUpdateStatus();
+                    }
+                }),
+            );
+            this.hydratingProgress = {
+                processed: Math.min(pending.length, offset + 800),
+                total: pending.length,
+            };
+            this.syncActivity(true);
+            await wait(0);
+        }
+        this.hydratingProgress = undefined;
+        this.syncActivity(false);
+        const afterHydrateCached = new Set(await savedCLIPFileIDs());
+        const missingClipImageIDs = pending
+            .filter(
+                (file) =>
+                    isCLIPImageSupported(file) &&
+                    !afterHydrateCached.has(file.id),
+            )
+            .map((file) => file.id);
+        await markFilesIndexableForMissingCLIP(missingClipImageIDs);
+        this.lastRemoteCLIPSyncAt = Date.now();
+        log.info(
+            `Synced remote image vectors for ${pending.length} candidate files (${missingClipImageIDs.length} images queued for local CLIP indexing)`,
+        );
     }
 
     async clusterFaces(masterKey: string, reason: ClusterFacesReason) {
@@ -269,6 +433,11 @@ const indexNextBatch = async (
     items: IndexableItem[],
     electron: ElectronMLWorker,
     delegate: MLWorkerDelegate | undefined,
+    onStageChange?: (
+        file: EnteFile,
+        stage: ActiveItemProgress["stage"],
+    ) => void,
+    onItemDone?: (fileID: number) => void,
 ) => {
     if (!self.navigator.onLine) {
         log.info("Skipping ML indexing since we are not online");
@@ -276,6 +445,7 @@ const indexNextBatch = async (
     }
 
     let failureCount = 0;
+    const savedClips: LocalCLIPIndex[] = [];
 
     // Parallelize fetch/decrypt, while native inference remains serialized below.
     const tasks = new Array<Promise<void> | undefined>(4).fill(undefined);
@@ -285,8 +455,10 @@ const indexNextBatch = async (
         for (let j = 0; j < tasks.length; j++) {
             if (i < items.length && !tasks[j]) {
                 tasks[j] = ((item: IndexableItem, j: number) =>
-                    index(item, electron)
-                        .then(() => {
+                    index(item, electron, onStageChange)
+                        .then((savedClip) => {
+                            if (savedClip) savedClips.push(savedClip);
+                            onItemDone?.(item.file.id);
                             tasks[j] = undefined;
                         })
                         .catch((e: unknown) => {
@@ -296,6 +468,7 @@ const indexNextBatch = async (
                                 _blockingMLInitError ??= e;
                             }
                             failureCount++;
+                            onItemDone?.(item.file.id);
                             tasks[j] = undefined;
                         }))(items[i++]!, j);
             }
@@ -310,7 +483,10 @@ const indexNextBatch = async (
 
     await Promise.all(tasks.filter((task) => task !== undefined));
 
-    clearCachedCLIPIndexes();
+    // Incrementally update in-memory vectors without reloading from IndexedDB.
+    if (savedClips.length > 0) {
+        upsertCachedCLIPIndexes(savedClips);
+    }
 
     const attemptedCount = i;
     const indexedCount = attemptedCount - failureCount;
@@ -339,13 +515,21 @@ const syncWithLocalFilesAndGetFilesToIndex = async (
     return new Map(fileIDsToIndex.map((id) => [id, fileByID.get(id)!]));
 };
 
+const isCLIPImageSupported = (file: EnteFile): boolean =>
+    file.metadata?.fileType !== FileType.video;
+
 const maxIndexableFileSize = 100 * 1000 * 1000;
 const index = async (
     { file, processableUploadItem, remoteMLData }: IndexableItem,
     electron: ElectronMLWorker,
-) => {
+    onStageChange?: (
+        file: EnteFile,
+        stage: ActiveItemProgress["stage"],
+    ) => void,
+): Promise<LocalCLIPIndex | undefined> => {
     const f = fileLogID(file);
     const fileID = file.id;
+    const needsCLIPForFile = isCLIPImageSupported(file);
 
     const existingRemoteFaceIndex = remoteMLData?.parsed?.face;
     const existingRemoteCLIPIndex = remoteMLData?.parsed?.clip;
@@ -360,21 +544,20 @@ const index = async (
     }
 
     let existingCLIPIndex: CLIPIndex | undefined;
-    if (
-        existingRemoteCLIPIndex &&
-        existingRemoteCLIPIndex.version >= clipIndexingVersion
-    ) {
+    if (isCompatibleCLIPIndex(existingRemoteCLIPIndex)) {
         const { embedding } = existingRemoteCLIPIndex;
         existingCLIPIndex = { embedding };
     }
+    const localCLIPIndex: LocalCLIPIndex | undefined = existingCLIPIndex
+        ? { fileID, ...existingCLIPIndex }
+        : undefined;
 
-    if (existingFaceIndex && existingCLIPIndex) {
-        await saveIndexes(
-            { fileID, ...existingFaceIndex },
-            { fileID, ...existingCLIPIndex },
-        );
-        return;
+    if (existingFaceIndex && (existingCLIPIndex || !needsCLIPForFile)) {
+        await saveIndexes({ fileID, ...existingFaceIndex }, localCLIPIndex);
+        return localCLIPIndex;
     }
+
+    onStageChange?.(file, "downloading");
 
     let source: IndexableImageSource;
     try {
@@ -399,9 +582,10 @@ const index = async (
     }
 
     const runFaces = !existingFaceIndex;
-    const runClip = !existingCLIPIndex;
+    const runClip = needsCLIPForFile && !existingCLIPIndex;
 
     const startTime = Date.now();
+    onStageChange?.(file, "indexing");
 
     let result: MLWorkerAnalyzeImageResult;
     try {
@@ -418,7 +602,9 @@ const index = async (
     }
 
     const faceIndex = existingFaceIndex ?? faceIndexFromAnalysisResult(result);
-    const clipIndex = existingCLIPIndex ?? clipIndexFromAnalysisResult(result);
+    const clipIndex =
+        existingCLIPIndex ??
+        (runClip ? clipIndexFromAnalysisResult(result) : undefined);
     const indexFlags = mlIndexFlagsForRustResult(result);
 
     log.debug(() => {
@@ -442,37 +628,52 @@ const index = async (
     const remoteCLIPIndex =
         existingCLIPIndex && existingRemoteCLIPIndex
             ? existingRemoteCLIPIndex
-            : {
-                  version: clipIndexingVersion,
-                  client: clientIdentifier,
-                  flags: indexFlags,
-                  ...clipIndex,
-              };
+            : clipIndex
+              ? {
+                    version: clipIndexingVersion,
+                    client: clientIdentifier,
+                    flags: indexFlags,
+                    ...clipIndex,
+                }
+              : undefined;
 
     // Preserve fields added by newer clients when upserting known indexes.
     const existingRawMLData = remoteMLData?.raw ?? {};
     const rawMLData: RawRemoteMLData = {
         ...existingRawMLData,
         ...(existingFaceIndex ? {} : { face: remoteFaceIndex }),
-        ...(existingCLIPIndex ? {} : { clip: remoteCLIPIndex }),
+        ...(remoteCLIPIndex && !existingCLIPIndex
+            ? { clip: remoteCLIPIndex }
+            : {}),
     };
 
     log.debug(() => ["Uploading ML data", rawMLData]);
+    onStageChange?.(file, "uploading");
 
     try {
         const lastUpdatedAt = remoteMLData?.updatedAt ?? 0;
         await putMLData(file, rawMLData, lastUpdatedAt);
     } catch (e) {
-        // 4xx is permanent except 409, which means the data already exists.
-        if (isHTTP4xxError(e)) {
-            if (!isHTTPErrorWithStatus(e, 409)) {
-                await markIndexingFailed(fileID);
+        if (isHTTPErrorWithStatus(e, 403)) {
+            // Non-owners cannot overwrite shared mldata on remote; keep locally.
+            log.warn(
+                `Skipping remote ML data upload for shared file ${f} (403)`,
+            );
+        } else {
+            // 4xx is permanent except 409, which means the data already exists.
+            if (isHTTP4xxError(e)) {
+                if (!isHTTPErrorWithStatus(e, 409)) {
+                    await markIndexingFailed(fileID);
+                }
             }
+            throw e;
         }
-        throw e;
     }
 
-    await saveIndexes({ fileID, ...faceIndex }, { fileID, ...clipIndex });
+    const localCLIPToSave: LocalCLIPIndex | undefined = clipIndex
+        ? { fileID, ...clipIndex }
+        : undefined;
+    await saveIndexes({ fileID, ...faceIndex }, localCLIPToSave);
 
     // Crop caching is best-effort and must not invalidate a saved index.
     if (runFaces && result.faceCrops) {
@@ -482,6 +683,7 @@ const index = async (
             log.error(`Failed to save face crops for ${f}`, e);
         }
     }
+    return localCLIPToSave;
 };
 
 const petsIndexingEnabled = false;

@@ -20,6 +20,7 @@
         "dev-main": "tsc && electron .",
         "dev-renderer": "npm run check-web-deps && cross-env-shell _ENTE_IS_DESKTOP=1 \"cd ../web && npm exec --workspace photos -- next dev --webpack -p 3008\"",
         "postinstall": "node scripts/postinstall.mjs",
+        "test:gemma": "node scripts/test-gemma-integration.cjs",
         "lint": "prettier --check --log-level warn . && eslint && tsc && tsc -p scripts",
         "lint:fix": "prettier --write --log-level warn . && eslint && tsc && tsc -p scripts"
     },
@@ -34,6 +35,7 @@
         "electron-updater": "6.8.9",
         "lru-cache": "11.5.1",
         "node-stream-zip": "1.15.0",
+        "onnxruntime-node": "1.31.1",
         "zod": "4.6.6"
     },
     "devDependencies": {
