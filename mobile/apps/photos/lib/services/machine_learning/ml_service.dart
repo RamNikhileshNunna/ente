@@ -164,23 +164,18 @@ class MLService {
     if (!hasGrantedMLConsent) {
       return;
     }
-    if (!localSettings.isMLLocalIndexingEnabled) {
-      _logger.info(
-        "Skipping ML model predownload because local indexing is disabled",
-      );
-      return;
-    }
     if (MLModelDownloadService.instance.areModelsDownloaded(
       onlyIndexingModels: false,
     )) {
       return;
     }
     try {
+      // Downloads only the ClipText search query encoder on mobile.
       await MLModelDownloadService.instance.ensureModelsDownloaded(
         onlyIndexingModels: false,
       );
     } catch (e, s) {
-      _logger.warning("Failed to predownload local ML models", e, s);
+      _logger.warning("Failed to predownload ClipText search model", e, s);
     }
   }
 
@@ -323,7 +318,9 @@ class MLService {
   }
 
   bool canFetch() {
-    if (localSettings.isMLLocalIndexingEnabled) return true;
+    if (localSettings.remoteFetchEnabled || localSettings.isMLLocalIndexingEnabled) {
+      return true;
+    }
     if (_lastRemoteFetch == null) {
       _lastRemoteFetch = DateTime.now().millisecondsSinceEpoch;
       return true;
@@ -653,14 +650,10 @@ class MLService {
     }
     if (!_canRunMLFunction(function: "Indexing")) return;
 
+    allowImageIndexing = false;
     bool rustRuntimePrepared = false;
     try {
-      _logger.info('starting image indexing');
-      if (allowImageIndexing && localSettings.isMLLocalIndexingEnabled) {
-        await MLModelDownloadService.instance.ensureModelsDownloaded(
-          onlyIndexingModels: true,
-        );
-      }
+      _logger.info('hydrating remote ML vectors (mobile local indexing disabled)');
       final Stream<List<FileMLInstruction>> instructionStream =
           fetchEmbeddingsAndInstructions(
             fileDownloadMlLimit,

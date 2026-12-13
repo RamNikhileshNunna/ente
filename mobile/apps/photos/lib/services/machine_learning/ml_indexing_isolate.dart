@@ -1,12 +1,7 @@
-import "package:flutter/foundation.dart" show debugPrint, kDebugMode;
 import "package:logging/logging.dart";
 import "package:photos/models/ml/ml_versions.dart"
     show mlIndexFlagCoreML, mlIndexFlagRuntimeRust, mlIndexFlagWebGPU;
-import "package:photos/service_locator.dart" show flagService, localSettings;
-import "package:photos/services/machine_learning/ml_exceptions.dart";
-import "package:photos/services/machine_learning/ml_model_download_service.dart";
 import "package:photos/services/machine_learning/ml_result.dart";
-import "package:photos/services/machine_learning/webgpu_execution_policy.dart";
 import "package:photos/utils/isolate/isolate_operations.dart";
 import "package:photos/utils/isolate/super_isolate.dart";
 import "package:photos/utils/ml_util.dart";
@@ -47,75 +42,14 @@ class MLIndexingIsolate extends SuperIsolate {
     FileMLInstruction instruction,
     String filePath,
   ) async {
-    try {
-      final rustRuntimeArgs = await _getCachedRustRuntimeArgs();
-      final enableWebGpu = await webGpuExecutionPolicy.isEligible();
-      _logger.info("Analyzing image ${instruction.fileKey} with Rust ML");
-
-      final isolateResult = await runInIsolate(IsolateOperation.analyzeImage, {
-        "enteFileID": instruction.fileKey,
-        "filePath": filePath,
-        "runFaces": instruction.shouldRunFaces,
-        "runClip": instruction.shouldRunClip,
-        "runPets": instruction.shouldRunPets,
-        ...rustRuntimeArgs,
-        "enableWebGpu": enableWebGpu,
-      });
-      if (isolateResult is RustCorruptModelException) {
-        _logger.severe(
-          "Rust ML reported a corrupt model at ${isolateResult.modelPath}; "
-          "stopping ML indexing for fileID ${instruction.fileKey}",
-        );
-        shouldPauseIndexingAndClustering = true;
-        throw isolateResult;
-      }
-      if (isolateResult is ModelDownloadNetworkException) {
-        throw isolateResult;
-      }
-      final resultJsonString = isolateResult as String?;
-      if (resultJsonString == null) {
-        if (!shouldPauseIndexingAndClustering) {
-          _logger.severe("Analyzing image in isolate returned null");
-        }
-        return null;
-      }
-      final result = MLResult.fromJsonString(resultJsonString);
-      _runtimeFlagCombinations.add(result.remoteFlags);
-      return result;
-    } catch (e, s) {
-      if (e is RustCorruptModelException || isExpectedMlSkipError(e)) {
-        rethrow;
-      }
-      _logger.severe(
-        "Could not analyze image with ID ${instruction.fileKey}",
-        e,
-        s,
-      );
-      if (kDebugMode) {
-        debugPrint(
-          "This image with fileID ${instruction.fileKey} has name ${instruction.file.displayName}.",
-        );
-      }
-      rethrow;
-    }
+    _logger.info(
+      "Skipping ML vector inference for ${instruction.fileKey}: mobile is search-only",
+    );
+    return null;
   }
 
-  Future<void> prepareRustRuntime() {
-    return _rustRuntimeLock.synchronized(() async {
-      _runtimeFlagCombinations.clear();
-      final rustRuntimeArgs = await _buildRustRuntimeArgs();
-      final frozenRuntimeArgs = Map<String, dynamic>.unmodifiable(
-        rustRuntimeArgs,
-      );
-      final result = await runInIsolate(
-        IsolateOperation.prepareRustMlRuntime,
-        frozenRuntimeArgs,
-      );
-      if (result is ModelDownloadNetworkException) {
-        throw result;
-      }
-      _cachedRustRuntimeArgs = frozenRuntimeArgs;
-    });
+  Future<void> prepareRustRuntime() async {
+    // Indexing models are disabled on mobile; nothing to prepare.
   }
 
   Future<void> releaseRustRuntime() async {
@@ -179,24 +113,4 @@ class MLIndexingIsolate extends SuperIsolate {
   }
 
   Future<void> cleanupLocalIndexingModels() => releaseRustRuntime();
-
-  Future<Map<String, dynamic>> _buildRustRuntimeArgs() async {
-    return {
-      "assetsDir": await MLModelDownloadService.instance.getAssetsDirectory(),
-      "preparePets":
-          flagService.petEnabled && localSettings.petRecognitionEnabled,
-      "enableWebGpu": await webGpuExecutionPolicy.isEligible(),
-    };
-  }
-
-  Future<Map<String, dynamic>> _getCachedRustRuntimeArgs() async {
-    final cachedArgs = _cachedRustRuntimeArgs;
-    if (cachedArgs != null) {
-      return cachedArgs;
-    }
-    final rustRuntimeArgs = await _buildRustRuntimeArgs();
-    final frozenArgs = Map<String, dynamic>.unmodifiable(rustRuntimeArgs);
-    _cachedRustRuntimeArgs ??= frozenArgs;
-    return _cachedRustRuntimeArgs!;
-  }
 }

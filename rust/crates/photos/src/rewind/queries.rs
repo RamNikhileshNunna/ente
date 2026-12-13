@@ -1,8 +1,8 @@
 use super::clip::Subject;
 use super::report::RewindColour;
-use crate::ml_db::CLIP_EMBEDDING_DIMENSIONS;
 
-pub(super) type TextEmbedding = [i8; CLIP_EMBEDDING_DIMENSIONS];
+// Legacy 512-dim MobileCLIP constants retained until rewind topics migrate to Gemma 2.
+pub(super) type TextEmbedding = [i8; 512];
 
 impl RewindColour {
     pub(super) fn embedding(self) -> &'static TextEmbedding {

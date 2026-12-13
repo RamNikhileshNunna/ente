@@ -171,6 +171,9 @@ fn unit(embedding: &TextEmbedding) -> Vec<f32> {
 }
 
 fn similarity(embedding: &[f32], query: &[f32]) -> f32 {
+    if embedding.len() != query.len() {
+        return 0.0;
+    }
     dot(embedding, query) as f32
 }
 

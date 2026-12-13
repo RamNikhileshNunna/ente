@@ -4,7 +4,7 @@ import "package:photos/db/ml/usearch_clip_vector_db.dart";
 import "package:photos/services/machine_learning/semantic_search/query_result.dart";
 
 abstract class ClipVectorDB {
-  static const int embeddingDimensions = 512;
+  static const int embeddingDimensions = 768;
   static const int embeddingBytesLength = embeddingDimensions * 4;
 
   static ClipVectorDB get instance => MLDataDB.isRustBackend

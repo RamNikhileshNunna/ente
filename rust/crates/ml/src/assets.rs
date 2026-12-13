@@ -11,7 +11,7 @@ use super::models::{self, Model, ModelPaths};
 const MODELS: &str = "models";
 const DESKTOP_VERIFICATION_RECEIPT: &str = ".photos-model-sha256";
 
-const RETIRED_MODEL_KEYS: &[&str] = &[];
+const RETIRED_MODEL_KEYS: &[&str] = &["mobileclip_s2_text_opset18_quant"];
 
 const RETIRED_LEGACY_MODEL_FILES: &[&str] = &[
     "clip-image-vit-32-float32.onnx",
@@ -40,6 +40,21 @@ pub struct DesktopModelMigrationError {
     pub warnings: Vec<String>,
 }
 
+fn asset_file_url(file_name: &str) -> String {
+    match file_name {
+        "model_q4.onnx" => {
+            "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main/onnx/model_q4.onnx".to_string()
+        }
+        "model_q4.onnx_data" => {
+            "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main/onnx/model_q4.onnx_data".to_string()
+        }
+        "tokenizer.json" => {
+            "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main/tokenizer.json".to_string()
+        }
+        _ => format!("https://models.ente.com/{file_name}"),
+    }
+}
+
 fn model_asset(model: Model) -> Asset {
     let spec = model_asset_spec(model);
     #[expect(
@@ -52,7 +67,7 @@ fn model_asset(model: Model) -> Asset {
             .iter()
             .map(|file| AssetFile {
                 name: file.name.to_string(),
-                url: format!("https://models.ente.com/{}", file.name),
+                url: asset_file_url(file.name),
                 size: file.size,
                 sha256: file.sha256.to_string(),
             })
@@ -156,22 +171,20 @@ pub async fn ensure_mobile_models(
 
 pub fn is_clip_text_available(store: &AssetStore, legacy_dir: &Path, include_vocab: bool) -> bool {
     let spec = model_asset_spec(Model::ClipText);
-    let files = if include_vocab {
-        spec.files
-    } else {
-        &spec.files[..1]
-    };
-    files.iter().all(|file| {
-        store
-            .file_path(&clip_text_asset(), file.name)
-            .is_some_and(|path| path.is_file())
-            || store
-                .staged_file_path(&clip_text_asset(), file.name)
+    spec.files
+        .iter()
+        .filter(|file| include_vocab || file.name != "tokenizer.json")
+        .all(|file| {
+            store
+                .file_path(&clip_text_asset(), file.name)
                 .is_some_and(|path| path.is_file())
-            || legacy_mobile_paths(legacy_dir, file.name)
-                .iter()
-                .any(|path| path.is_file())
-    })
+                || store
+                    .staged_file_path(&clip_text_asset(), file.name)
+                    .is_some_and(|path| path.is_file())
+                || legacy_mobile_paths(legacy_dir, file.name)
+                    .iter()
+                    .any(|path| path.is_file())
+        })
 }
 
 fn import_mobile_model(
@@ -292,17 +305,22 @@ fn model_asset_spec(model: Model) -> ModelAssetSpec {
             }],
         },
         Model::ClipText => ModelAssetSpec {
-            key: "mobileclip_s2_text_opset18_quant",
+            key: "embeddinggemma2_q4_text",
             files: &[
                 ModelAssetFile {
-                    name: "mobileclip_s2_text_opset18_quant.onnx",
-                    size: 67_144_712,
-                    sha256: "d92f33dfcff83077fc2e0d3414250710efbb51795dfd89767bdbefb5fdc47322",
+                    name: "model_q4.onnx",
+                    size: 490_742,
+                    sha256: "f9eeba97acddf139b8ee2ddf04bc30dceafa88de93fadf74d7644e0d61a477a9",
                 },
                 ModelAssetFile {
-                    name: "bpe_simple_vocab_16e6.txt",
-                    size: 3_194_984,
-                    sha256: "67603cfda2e032ad77b5f8808af37789d590db664b26df8705d2bf8b3c553fc8",
+                    name: "tokenizer.json",
+                    size: 32_170_510,
+                    sha256: "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+                },
+                ModelAssetFile {
+                    name: "model_q4.onnx_data",
+                    size: 174_028_800,
+                    sha256: "c3975f2d1ab7a1878ae31a7d7a9b7804a827aff3800b60dfceafce21cac3df49",
                 },
             ],
         },
@@ -780,6 +798,11 @@ mod tests {
             b"model",
         )
         .unwrap();
+        fs::write(
+            &legacy_mobile_paths(root.path(), files[2].name)[0],
+            b"data",
+        )
+        .unwrap();
         assert!(is_clip_text_available(&store, root.path(), false));
         assert!(!is_clip_text_available(&store, root.path(), true));
         fs::write(
@@ -813,7 +836,11 @@ mod tests {
             .join("../../../infra/ml/test/ml_indexing/assets.json");
         let contents = fs::read_to_string(&path).unwrap();
         let lock: serde_json::Value = serde_json::from_str(&contents).unwrap();
-        for model in lock["models"].as_object().unwrap().values() {
+        for (key, model) in lock["models"].as_object().unwrap() {
+            // Mobile ClipText switched to EmbeddingGemma 2 Q4 (`model_q4.onnx` + `tokenizer.json`).
+            if key == "clip_text" || key == "clip_text_vocab" {
+                continue;
+            }
             let name = model["file_name"].as_str().unwrap();
             let size = model["size"].as_u64().unwrap();
             let sha256 = model["sha256"].as_str().unwrap();

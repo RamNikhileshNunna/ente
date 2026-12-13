@@ -8,9 +8,9 @@ use crate::ml_db::schema;
 use crate::ml_db::vector_encoding::{decode_f32, encode_f32};
 use crate::ml_db::{MlDb, Result};
 
-pub const CLIP_ML_VERSION: i64 = 1;
+pub const CLIP_ML_VERSION: i64 = 2;
 
-pub const CLIP_EMBEDDING_DIMENSIONS: usize = 512;
+pub const CLIP_EMBEDDING_DIMENSIONS: usize = 768;
 pub const CLIP_EMBEDDING_BYTES_LENGTH: i64 = CLIP_EMBEDDING_DIMENSIONS as i64 * 4;
 
 #[derive(Clone, Debug, PartialEq)]

@@ -7,21 +7,20 @@ use crate::{
     types::ClipResult,
 };
 
-use super::{CLIP_TEXT_TOKEN_COUNT, finish_embedding};
+use super::finish_embedding;
 
 fn run_clip_text(runtime: &MlRuntimeView<'_>, token_ids: &[i32]) -> MlResult<ClipResult> {
-    if token_ids.len() != CLIP_TEXT_TOKEN_COUNT {
-        return Err(MlError::InvalidRequest(format!(
-            "clip text expects exactly {CLIP_TEXT_TOKEN_COUNT} tokens, got {}",
-            token_ids.len()
-        )));
+    if token_ids.is_empty() {
+        return Err(MlError::InvalidRequest(
+            "gemma2 text expects at least one token id".to_string(),
+        ));
     }
 
     let (shape, output) = runtime.run(Model::ClipText, |session| {
-        onnx::run_i32_f32(session, token_ids, [1, CLIP_TEXT_TOKEN_COUNT as i64])
+        onnx::run_gemma2_text(session, token_ids)
     })?;
 
-    finish_embedding("CLIP text", shape, output)
+    finish_embedding("EmbeddingGemma 2 text", shape, output)
 }
 
 pub(crate) fn run_clip_text_query(
@@ -29,6 +28,7 @@ pub(crate) fn run_clip_text_query(
     query: &str,
     vocab_path: &str,
 ) -> MlResult<ClipResult> {
-    let token_ids = tokenizer::tokenize_clip_text(query, vocab_path)?;
+    let formatted = tokenizer::format_search_query(query);
+    let token_ids = tokenizer::tokenize_clip_text(&formatted, vocab_path)?;
     run_clip_text(runtime, &token_ids)
 }

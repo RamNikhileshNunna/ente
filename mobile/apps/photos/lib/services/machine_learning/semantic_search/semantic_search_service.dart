@@ -30,7 +30,7 @@ class SemanticSearchService {
       SemanticSearchService._privateConstructor();
 
   final LRUMap<String, List<double>> _queryEmbeddingCache = LRUMap(20);
-  static const kMinimumSimilarityThreshold = 0.175;
+  static const kMinimumSimilarityThreshold = 0.63;
   IMLDataDB<int> get _mlDataDB =>
       isLocalGalleryMode ? MLDataDB.localGalleryInstance : MLDataDB.instance;
   ClipVectorDB get _vectorDB => isLocalGalleryMode

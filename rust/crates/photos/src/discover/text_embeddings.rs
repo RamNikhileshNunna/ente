@@ -1,6 +1,5 @@
-use crate::ml_db::CLIP_EMBEDDING_DIMENSIONS;
-
-pub(super) type TextEmbedding = [i8; CLIP_EMBEDDING_DIMENSIONS];
+// Legacy 512-dim MobileCLIP constants retained until discover prompts migrate to Gemma 2.
+pub(super) type TextEmbedding = [i8; 512];
 
 pub(super) static QUERY_EMBEDDINGS: [(&str, TextEmbedding); 16] = [
     (

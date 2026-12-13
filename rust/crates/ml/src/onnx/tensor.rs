@@ -204,17 +204,40 @@ pub(crate) fn with_prepared_float_output<const N: usize, T>(
     }
 }
 
-pub(crate) fn run_i32_f32<const N: usize>(
+pub(crate) fn run_gemma2_text(
     session: &mut Session,
-    input: &[i32],
-    input_shape: [i64; N],
+    token_ids: &[i32],
 ) -> SessionRunResult<(Vec<i64>, Vec<f32>)> {
-    let input_tensor = TensorRef::<i32>::from_array_view((input_shape, input))?;
-    let outputs = run_inference(session, ort::inputs![input_tensor])?;
+    let seq_len = token_ids.len();
+    let ids_i64: Vec<i64> = token_ids.iter().map(|&id| i64::from(id)).collect();
+    let mask_i64 = vec![1i64; seq_len];
+    let empty_f32: [f32; 0] = [];
+    let seq_len_i64 = i64::try_from(seq_len)
+        .map_err(|_| MlError::InvalidRequest("query token sequence too long".to_string()))?;
+
+    let ids_tensor = TensorRef::<i64>::from_array_view(([1i64, seq_len_i64], ids_i64.as_slice()))?;
+    let mask_tensor = TensorRef::<i64>::from_array_view(([1i64, seq_len_i64], mask_i64.as_slice()))?;
+    let empty_img = TensorRef::<f32>::from_array_view(([0i64, 512], empty_f32.as_slice()))?;
+    let empty_vid = TensorRef::<f32>::from_array_view(([0i64, 512], empty_f32.as_slice()))?;
+    let empty_aud = TensorRef::<f32>::from_array_view(([0i64, 512], empty_f32.as_slice()))?;
+
+    let outputs = run_inference(
+        session,
+        ort::inputs![
+            "input_ids" => ids_tensor,
+            "attention_mask" => mask_tensor,
+            "image_features" => empty_img,
+            "video_features" => empty_vid,
+            "audio_features" => empty_aud,
+        ],
+    )?;
+
     if outputs.len() == 0 {
-        return Err(MlError::Ort("missing first output tensor".to_string()).into());
+        return Err(MlError::Ort("missing output tensor".to_string()).into());
     }
-    let output = &outputs[0];
+    let output = outputs
+        .get("sentence_embedding")
+        .unwrap_or(&outputs[outputs.len() - 1]);
     let (tensor_shape, tensor_data) = output.try_extract_tensor::<f32>()?;
     let shape = tensor_shape.iter().copied().collect::<Vec<_>>();
     let data = tensor_data.to_vec();

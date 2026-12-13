@@ -64,6 +64,9 @@ fn index_matches(store: &MlStore, queries: &[ClipQuery]) -> Result<Option<Vec<Ve
     queries
         .iter()
         .map(|query| {
+            if query.embedding.len() != crate::ml_db::CLIP_EMBEDDING_DIMENSIONS {
+                return Ok(Vec::new());
+            }
             let params = SearchParams {
                 limit: None,
                 max_distance: Some((1.0 - query.minimum_similarity) as f32),
@@ -81,14 +84,31 @@ fn index_matches(store: &MlStore, queries: &[ClipQuery]) -> Result<Option<Vec<Ve
 }
 
 fn scan_matches(store: &MlStore, queries: &[ClipQuery]) -> Result<Vec<Vec<i64>>> {
-    Ok(store
-        .scan_clip_similarities(queries)?
+    let compatible: Vec<ClipQuery> = queries
+        .iter()
+        .filter(|q| q.embedding.len() == crate::ml_db::CLIP_EMBEDDING_DIMENSIONS)
+        .cloned()
+        .collect();
+    if compatible.is_empty() {
+        return Ok(vec![Vec::new(); queries.len()]);
+    }
+    let mut results = store
+        .scan_clip_similarities(&compatible)?
         .into_iter()
         .map(|similarities| {
             similarities
                 .into_iter()
                 .map(|similarity| similarity.file_id)
                 .collect()
+        });
+    Ok(queries
+        .iter()
+        .map(|q| {
+            if q.embedding.len() == crate::ml_db::CLIP_EMBEDDING_DIMENSIONS {
+                results.next().unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         })
         .collect())
 }

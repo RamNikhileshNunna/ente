@@ -1,7 +1,7 @@
 use super::output::{ClipMemoryType, PeopleActivity};
-use crate::ml_db::CLIP_EMBEDDING_DIMENSIONS;
 
-pub(super) type TextEmbedding = [i8; CLIP_EMBEDDING_DIMENSIONS];
+// Legacy 512-dim MobileCLIP constants retained until static memories migrate to Gemma 2.
+pub(super) type TextEmbedding = [i8; 512];
 
 pub(super) static NOSTALGIA: TextEmbedding = [
     0, -2, 1, -11, 7, 12, -5, 3, -2, -3, 4, -1, -6, -5, 6, 126, -3, 0, 2, -12, 2, -6, -8, 0, 8,

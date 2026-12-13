@@ -22,7 +22,7 @@ pub(crate) use ort::session::Session as SessionHandle;
 pub(crate) use providers::ExecutionMode;
 use tensor::run_golden_tensor;
 pub(crate) use tensor::{
-    BorrowedFloatTensor, FloatTensorData, PreparedF32Input, run_f32, run_i32_f32,
+    BorrowedFloatTensor, FloatTensorData, PreparedF32Input, run_f32, run_gemma2_text,
     with_prepared_float_output,
 };
 

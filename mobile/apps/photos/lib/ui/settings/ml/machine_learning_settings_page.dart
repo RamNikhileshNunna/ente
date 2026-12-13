@@ -281,32 +281,7 @@ class _MachineLearningSettingsPageState
             icon: HugeIcons.strokeRoundedCpu,
             size: IconSizes.small,
           ),
-          trailing: ToggleSwitchComponent.async(
-            value: () => localSettings.isMLLocalIndexingEnabled,
-            onChanged: () async {
-              final oldMlEnabled =
-                  hasGrantedMLConsent && localSettings.isMLLocalIndexingEnabled;
-              final localIndexing = await localSettings.toggleLocalMLIndexing();
-              final newMlEnabled = hasGrantedMLConsent && localIndexing;
-              memoriesCacheService.queueUpdateCache();
-              Bus.instance.fire(NotificationEvent());
-              if (localIndexing) {
-                unawaited(MLService.instance.runAllML(force: true));
-              } else {
-                MLService.instance.stopActiveRun(MlStopReason.manual);
-                unawaited(
-                  MLIndexingIsolate.instance.cleanupLocalIndexingModels(),
-                );
-                if (oldMlEnabled && !newMlEnabled) {
-                  await memoriesCacheService.purgeMlOnlyMemoriesFromCache();
-                }
-              }
-
-              if (mounted) {
-                setState(() {});
-              }
-            },
-          ),
+          trailing: const Text("Search only"),
         ),
         const SizedBox(height: 12),
         MLModelDownloadService.instance.areModelsDownloaded(

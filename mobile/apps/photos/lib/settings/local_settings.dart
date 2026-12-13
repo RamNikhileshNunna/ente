@@ -369,14 +369,9 @@ class LocalSettings {
       ? _kLocalGalleryMLLocalIndexingEnabled
       : _kisMLLocalIndexingEnabled;
 
-  bool get _defaultMLLocalIndexingEnabled => isLocalGalleryMode
-      ? enoughRamForLocalGalleryLocalIndexing
-      : enoughRamForLocalIndexing;
+  bool get _defaultMLLocalIndexingEnabled => false;
 
-  bool get isMLLocalIndexingEnabled {
-    return _prefs.getBool(_mlLocalIndexingKey) ??
-        _defaultMLLocalIndexingEnabled;
-  }
+  bool get isMLLocalIndexingEnabled => false;
 
   bool get isSmartMemoriesEnabled =>
       _prefs.getBool(kCuratedMemoriesEnabled) ?? true;
@@ -447,11 +442,9 @@ class LocalSettings {
   }
 
   Future<bool> toggleLocalMLIndexing() async {
-    final nextValue =
-        !(_prefs.getBool(_mlLocalIndexingKey) ??
-            _defaultMLLocalIndexingEnabled);
-    await _prefs.setBool(_mlLocalIndexingKey, nextValue);
-    return nextValue;
+    // Vector inference and indexing are disabled on mobile; only search queries run on-device.
+    await _prefs.setBool(_mlLocalIndexingKey, false);
+    return false;
   }
 
   bool get hasSeenMLEnablingBanner =>

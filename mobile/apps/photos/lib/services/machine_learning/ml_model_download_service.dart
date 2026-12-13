@@ -84,10 +84,11 @@ class MLModelDownloadService {
         await _cancelModelDownloadRetry();
         return;
       }
-      if (!localSettings.isMLLocalIndexingEnabled) {
+      if (onlyIndexingModels) {
         _logger.info(
-          "Skipping ML model download because local indexing is disabled",
+          "Skipping indexing model download: mobile runs search queries only",
         );
+        _areIndexingModelsDownloaded = true;
         await _cancelModelDownloadRetry();
         return;
       }
@@ -99,23 +100,16 @@ class MLModelDownloadService {
         return;
       }
 
-      final downloadIndexing = !_areIndexingModelsDownloaded;
-      final downloadText =
-          !onlyIndexingModels && !_areNonIndexingModelsDownloaded;
-      if (!downloadIndexing && !downloadText) return;
+      if (_areNonIndexingModelsDownloaded) return;
 
-      _logger.info(
-        onlyIndexingModels
-            ? "Downloading indexing ML models"
-            : "Downloading all ML models",
-      );
+      _logger.info("Downloading EmbeddingGemma 2 search query model");
       try {
         await for (final update in rust_ml.preloadMlModels(
           assetsDir: await getAssetsDirectory(),
-          runFaces: downloadIndexing,
-          runClip: downloadIndexing,
-          runPets: downloadIndexing && _shouldDownloadPetModels,
-          includeClipText: downloadText,
+          runFaces: false,
+          runClip: false,
+          runPets: false,
+          includeClipText: true,
         )) {
           switch (update) {
             case rust_ml.ModelDownloadEvent_Progress():
@@ -159,10 +153,6 @@ class MLModelDownloadService {
     });
   }
 
-  bool get _shouldDownloadPetModels {
-    return flagService.petEnabled && localSettings.petRecognitionEnabled;
-  }
-
   void _listenForHighBandwidthModelDownloadRetry({
     required bool onlyIndexingModels,
   }) {
@@ -201,13 +191,6 @@ class MLModelDownloadService {
     if (!hasGrantedMLConsent) {
       _logger.info(
         "Stopping ML model download retry because ML consent is off",
-      );
-      await _cancelModelDownloadRetry();
-      return;
-    }
-    if (!localSettings.isMLLocalIndexingEnabled) {
-      _logger.info(
-        "Stopping ML model download retry because local indexing is disabled",
       );
       await _cancelModelDownloadRetry();
       return;

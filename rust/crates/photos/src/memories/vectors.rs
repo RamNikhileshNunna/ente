@@ -3,6 +3,9 @@ use crate::ml_store::{Index, MlStore, Result, SearchParams};
 
 impl ClipVectors for MlStore {
     fn matches(&self, query: &[f32], min_similarity: f32) -> Result<Vec<(i64, f32)>> {
+        if query.len() != crate::ml_db::CLIP_EMBEDDING_DIMENSIONS {
+            return Ok(Vec::new());
+        }
         let params = SearchParams {
             limit: None,
             max_distance: Some(1.0 - min_similarity),

@@ -13,7 +13,6 @@ use crate::{
 };
 
 pub(super) const CLIP_IMAGE_INPUT_SIZE: usize = 256;
-pub(super) const CLIP_TEXT_TOKEN_COUNT: usize = 77;
 
 pub(super) fn finish_embedding(
     name: &str,
