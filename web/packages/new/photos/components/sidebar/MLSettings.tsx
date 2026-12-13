@@ -19,9 +19,11 @@ import {
 } from "ente-base/components/mui/SidebarDrawer";
 import { useBaseContext } from "ente-base/context";
 import {
+    deleteAllEmbeddings,
     disableML,
     enableML,
     refreshMLStatus,
+    reindexEntireLibrary,
     type MLStatus,
 } from "ente-new/photos/services/ml";
 import { t } from "i18next";
@@ -252,13 +254,19 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
             status = t("indexing_status_fetching");
             break;
         case "indexing":
-            status = t("indexing_status_running");
+            status = mlStatus.details?.clearing
+                ? "Deleting embeddings"
+                : t("indexing_status_running");
             break;
         case "clustering":
             status = t("people");
             break;
         default:
-            status = phaseFailed ? t("error") : t("indexing_status_done");
+            status = mlStatus.details?.pausedAfterClear
+                ? "Cleared (paused)"
+                : phaseFailed
+                  ? t("error")
+                  : t("indexing_status_done");
             break;
     }
 
@@ -274,8 +282,13 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
 
     let activitySummary: string;
     switch (details?.currentStage) {
+        case "clearing_server": {
+            const cleared = details.clearing?.clearedCount ?? 0;
+            activitySummary = `Deleting server & local embeddings (${cleared.toLocaleString()} cleared)`;
+            break;
+        }
         case "downloading":
-            activitySummary = "Downloading photo";
+            activitySummary = "Downloading original photo";
             break;
         case "indexing":
             activitySummary = "Computing FP32 & face embeddings";
@@ -296,12 +309,13 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
             activitySummary = `Clustering faces (${nSyncedFiles.toLocaleString()} / ${nTotalFiles.toLocaleString()})`;
             break;
         default:
-            activitySummary =
-                phase === "done"
-                    ? "Idle — library up to date"
-                    : phase === "scheduled" && (details?.nPendingFiles ?? 0) > 0
-                      ? `${details!.nPendingFiles.toLocaleString()} photos queued`
-                      : "Waiting";
+            activitySummary = details?.pausedAfterClear
+                ? "Server & local embeddings deleted"
+                : phase === "done"
+                  ? "Idle — library up to date"
+                  : phase === "scheduled" && (details?.nPendingFiles ?? 0) > 0
+                    ? `${details!.nPendingFiles.toLocaleString()} photos queued`
+                    : "Waiting";
             break;
     }
 
@@ -331,6 +345,8 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
         ? `${formatDevice(runtime.textDevice)}${runtime.lastTextMs !== undefined ? ` (${runtime.lastTextMs} ms)` : ""}`
         : "Ready";
 
+    const isClearing = Boolean(details?.clearing);
+
     const confirmDisableML = () =>
         showMiniDialog({
             title: t("ml_search_disable"),
@@ -339,6 +355,44 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
                 text: t("disable"),
                 color: "critical",
                 action: onDisableML,
+            },
+        });
+
+    const confirmReindexLibrary = () =>
+        showMiniDialog({
+            title: "Re-index entire library?",
+            message:
+                "This clears local ML caches and runs a full indexing pass across your library. If server embeddings were deleted, every photo will be recomputed from full-resolution originals and synced to the cloud.",
+            continue: {
+                text: "Re-index",
+                color: "accent",
+                action: () => void reindexEntireLibrary(),
+            },
+        });
+
+    const confirmDeleteAllOnly = () =>
+        showMiniDialog({
+            title: "Delete server & local embeddings?",
+            message:
+                "This permanently deletes all CLIP search and face embeddings from both this device and the Ente server (mobile and desktop will lose visual/face search results until re-indexed). Photos and albums themselves are not deleted.",
+            continue: {
+                text: "Delete all",
+                color: "critical",
+                action: () =>
+                    void deleteAllEmbeddings({ reindexAfter: false }),
+            },
+        });
+
+    const confirmDeleteAndReindex = () =>
+        showMiniDialog({
+            title: "Delete all embeddings & re-index?",
+            message:
+                "This deletes all existing CLIP and face embeddings on both the Ente server and this device, then immediately re-indexes every photo from full-resolution originals at EmbeddingGemma 2 FP32 precision and syncs them back to the cloud.",
+            continue: {
+                text: "Delete & re-index",
+                color: "critical",
+                action: () =>
+                    void deleteAllEmbeddings({ reindexAfter: true }),
             },
         });
 
@@ -493,7 +547,43 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
                 <Divider sx={{ mx: 1.5 }} />
                 {infoRow("Query encoder", textComputeText)}
                 <Divider sx={{ mx: 1.5 }} />
+                {infoRow("Input source", "Full-resolution originals")}
+                <Divider sx={{ mx: 1.5 }} />
                 {infoRow("Cloud sync", "Encrypted (Desktop & Mobile)")}
+            </Stack>
+
+            <Stack sx={{ gap: 1 }}>
+                <Typography
+                    variant="small"
+                    sx={{ color: "text.faint", px: 2 }}
+                >
+                    Index Management
+                </Typography>
+                <Button
+                    fullWidth
+                    color="secondary"
+                    disabled={isClearing}
+                    onClick={confirmReindexLibrary}
+                >
+                    Re-index entire library
+                </Button>
+                <Button
+                    fullWidth
+                    color="critical"
+                    disabled={isClearing}
+                    onClick={confirmDeleteAndReindex}
+                >
+                    Delete all & re-index library
+                </Button>
+                <Button
+                    fullWidth
+                    color="critical"
+                    variant="outlined"
+                    disabled={isClearing}
+                    onClick={confirmDeleteAllOnly}
+                >
+                    Delete server & local embeddings
+                </Button>
             </Stack>
         </Stack>
     );

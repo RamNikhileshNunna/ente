@@ -211,6 +211,22 @@ const remoteMLDataFromJSONString = (
 };
 
 /**
+ * Remove local/server ML embeddings (`face` and `clip`) while preserving any
+ * unrelated top-level metadata keys on `raw`.
+ */
+export const stripEmbeddingsFromMLData = (
+    raw: RawRemoteMLData,
+): { stripped: RawRemoteMLData; changed: boolean } => {
+    const hasFace = "face" in raw && raw.face !== undefined;
+    const hasClip = "clip" in raw && raw.clip !== undefined;
+    if (!hasFace && !hasClip) {
+        return { stripped: raw, changed: false };
+    }
+    const { face: _face, clip: _clip, ...rest } = raw;
+    return { stripped: rest, changed: true };
+};
+
+/**
  * Update the ML data stored for given {@link file} on remote.
  *
  * This allows other clients to directly pull the ML data instead of needing to

@@ -145,7 +145,7 @@ function load(name) {
                 esModuleInterop: true,
             },
         },
-    ).outputText;
+    ).outputText.replace(/import\.meta\.url/g, '"file:///ml/"');
     const exports = {};
     vm.runInNewContext(
         code,
@@ -287,6 +287,199 @@ function load(name) {
     assert.ok(peak > 1 && peak <= 8);
     assert.equal(decrypted.get(1).raw.unknown.preserved, true);
     assert.equal(decrypted.get(1).parsed.clip.embedding.length, 768);
+    const { stripEmbeddingsFromMLData } = load("ml-data");
+    const stripped = stripEmbeddingsFromMLData({
+        face: { version: 1 },
+        clip: valid,
+        unknown: { preserved: true },
+    });
+    assert.equal(stripped.changed, true);
+    assert.equal("face" in stripped.stripped, false);
+    assert.equal("clip" in stripped.stripped, false);
+    assert.equal(stripped.stripped.unknown.preserved, true);
+    assert.equal(stripEmbeddingsFromMLData(stripped.stripped).changed, false);
+
+    // Exercise deleteAllEmbeddings + mlPausedAfterClear + reindexEntireLibrary in ml/index.ts
+    const localStorageMap = new Map([["mlEnabled", "1"]]);
+    const localStorageMock = {
+        getItem: (k) => localStorageMap.get(k) ?? null,
+        setItem: (k, v) => localStorageMap.set(k, String(v)),
+        removeItem: (k) => localStorageMap.delete(k),
+    };
+    const serverMLStore = new Map([
+        [1, { raw: { face: { version: 1 }, clip: valid, custom: { a: 1 } }, updatedAt: 10 }],
+        [2, { raw: { face: { version: 1 }, clip: valid }, updatedAt: 20 }],
+        [3, { raw: { customOnly: true }, updatedAt: 30 }],
+    ]);
+    let workerIndexCalls = 0;
+    let clearDBCalls = 0;
+    let clearBlobCacheCalls = 0;
+    const conflictOnce = new Set([2]);
+    const indexModules = {
+        ...modules,
+        comlink: { proxy: (x) => x, transfer: (x) => x },
+        "ente-accounts/services/user": { ensureLocalUser: () => ({ id: 1 }) },
+        "ente-base/app": { isDesktop: true },
+        "ente-base/blob-cache": {
+            blobCache: async () => ({ has: async () => false }),
+            clearBlobCache: async () => {
+                clearBlobCacheCalls++;
+            },
+        },
+        "ente-base/electron": { ensureElectron: () => ({}) },
+        "ente-base/session": { ensureMasterKeyFromSession: async () => "key" },
+        "ente-base/worker/comlink-worker": {
+            ComlinkWorker: class {
+                constructor() {
+                    this.remote = Promise.resolve({
+                        init: async () => {},
+                        index: async () => {
+                            workerIndexCalls++;
+                            return 0;
+                        },
+                        clusterFaces: async () => {},
+                        clusteringProgress: Promise.resolve(undefined),
+                        state: Promise.resolve("idle"),
+                        activity: Promise.resolve({ stage: "idle", activeItemsCount: 0 }),
+                        getRuntimeStatus: async () => ({
+                            model: "EmbeddingGemma 2 (FP32)",
+                            textDevice: "cuda",
+                            visionDevice: "cuda",
+                            softTokens: 1120,
+                        }),
+                    });
+                }
+                terminate() {}
+            },
+        },
+        "ente-gallery/services/upload": {},
+        "ente-gallery/utils/native-worker": {
+            createUtilityProcess: async () => ({}),
+        },
+        "ente-media/file-type": { FileType: { image: 0, video: 1, livePhoto: 2 } },
+        "ente-utils/promise": {
+            throttled: (fn) => fn,
+            wait: async () => {},
+        },
+        "p-debounce": (fn) => fn,
+        "../photos-fdb": {
+            savedCollectionFiles: async () => [
+                { id: 1, ownerID: 1, metadata: { fileType: 0 } },
+                { id: 2, ownerID: 1, metadata: { fileType: 0 } },
+            ],
+            savedTrashItems: async () => [
+                { file: { id: 3, ownerID: 1, metadata: { fileType: 0 } } },
+            ],
+        },
+        "../remote-store": {
+            getRemoteFlag: async () => true,
+            updateRemoteFlag: async () => {},
+        },
+        "../search": { setSearchPeople: noop },
+        "../user-entity": {
+            addUserEntity: async () => {},
+            pullUserEntities: async () => {},
+            savedCGroups: async () => [],
+            updateOrCreateUserEntities: async () => {},
+        },
+        "../user-entity/remote": { deleteUserEntity: async () => {} },
+        "./cluster": {},
+        "./crop": { regenerateFaceCrops: async () => {} },
+        "./db": {
+            clearMLDB: async () => {
+                clearDBCalls++;
+                indexes.clear();
+            },
+            resetFailedFileStatuses: async () => {},
+            savedFaceIndex: async () => undefined,
+            savedIndexCounts: async () => ({
+                indexableCount: 0,
+                indexedCount: indexes.size,
+                failedCount: 0,
+                clipCount: indexes.size,
+                faceCount: 0,
+            }),
+        },
+        "./ml-data": {
+            fetchMLData: async (batch) => {
+                const out = new Map();
+                for (const id of batch.keys()) {
+                    if (serverMLStore.has(id)) out.set(id, serverMLStore.get(id));
+                }
+                return out;
+            },
+            putMLData: async (file, raw, updatedAt) => {
+                if (conflictOnce.has(file.id)) {
+                    conflictOnce.delete(file.id);
+                    const err = new Error("409");
+                    err.status = 409;
+                    throw err;
+                }
+                serverMLStore.set(file.id, { raw, updatedAt: updatedAt + 1 });
+            },
+            stripEmbeddingsFromMLData,
+        },
+        "./people": {
+            _applyPersonSuggestionUpdates: async () => {},
+            filterNamedPeople: () => [],
+            reconstructPeopleState: async () => ({
+                people: [],
+                visiblePeople: [],
+                personByFaceID: new Map(),
+            }),
+        },
+        "./worker": { MLWorker },
+        "ente-base/http": {
+            isHTTPErrorWithStatus: (e, code) => e?.status === code,
+        },
+    };
+    const indexCode = ts.transpileModule(
+        fs.readFileSync(root + "index.ts", "utf8"),
+        {
+            compilerOptions: {
+                target: ts.ScriptTarget.ES2022,
+                module: ts.ModuleKind.CommonJS,
+                esModuleInterop: true,
+            },
+        },
+    ).outputText.replace(/import\.meta\.url/g, '"file:///ml/"');
+    const mlIndex = {};
+    vm.runInNewContext(
+        indexCode,
+        {
+            exports: mlIndex,
+            require: (n) => {
+                if (!(n in indexModules)) throw Error("Unexpected import " + n);
+                return indexModules[n];
+            },
+            Worker: class {},
+            URL: class {},
+            localStorage: localStorageMock,
+            setTimeout,
+            clearTimeout,
+            Date,
+            Promise,
+            Map,
+            Set,
+        },
+        { filename: "index.js" },
+    );
+    mlIndex.initML();
+    await mlIndex.deleteAllEmbeddings({ reindexAfter: false });
+    assert.equal(clearDBCalls, 1);
+    assert.equal(clearBlobCacheCalls, 1);
+    assert.equal("face" in serverMLStore.get(1).raw, false);
+    assert.equal("clip" in serverMLStore.get(1).raw, false);
+    assert.equal(serverMLStore.get(1).raw.custom.a, 1);
+    assert.equal("clip" in serverMLStore.get(2).raw, false);
+    assert.equal(serverMLStore.get(3).updatedAt, 30); // untouched when no embeddings
+    assert.equal(localStorageMock.getItem("mlPausedAfterClear"), "1");
+    await mlIndex.mlSync();
+    assert.equal(workerIndexCalls, 0); // paused after clear until explicit re-index
+    await mlIndex.reindexEntireLibrary();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(localStorageMock.getItem("mlPausedAfterClear"), null);
+    assert.equal(workerIndexCalls, 1);
     console.log(
         JSON.stringify({
             regressions: "passed",
@@ -304,6 +497,8 @@ function load(name) {
                 "bounded parallel decryption",
                 "corrupt item isolation",
                 "unknown ML fields preserved",
+                "server embedding stripping preserves unknown fields",
+                "delete server and local embeddings with 409 retry and reindex",
             ],
         }),
     );

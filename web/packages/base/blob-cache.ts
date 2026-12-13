@@ -225,6 +225,25 @@ const openOPFSCacheWeb = async (name: BlobCacheNamespace) => {
     };
 };
 
+/** Delete all entries inside a single {@link BlobCache} namespace. */
+export const clearBlobCache = async (name: BlobCacheNamespace) => {
+    cachedCaches.delete(name);
+    if (isDesktop) {
+        try {
+            const root = await navigator.storage.getDirectory();
+            const cacheDir = await root.getDirectoryHandle("cache");
+            await cacheDir.removeEntry(name, { recursive: true });
+        } catch (e) {
+            if (e instanceof DOMException && e.name == "NotFoundError") {
+                return;
+            }
+            throw e;
+        }
+    } else {
+        await caches.delete(name);
+    }
+};
+
 /**
  * Delete all cached data, including cached caches.
  *
