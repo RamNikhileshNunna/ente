@@ -360,15 +360,31 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
     const runtime = details?.runtime;
     const modelSummary = runtime?.model ?? "EmbeddingGemma 2 (FP32)";
     const imageEngineSummary = runtime
-        ? `${runtime.visionDevice.toUpperCase()} · ${runtime.softTokens} tokens${
-              runtime.lastImageMs !== undefined ? ` · ${runtime.lastImageMs} ms` : ""
-          }`
-        : "FP32 (CUDA / CPU on first image)";
+        ? runtime.visionDevice === "idle"
+            ? `Idle (unloaded · 0 VRAM${
+                  runtime.lastImageMs !== undefined
+                      ? ` · last ${runtime.lastImageMs} ms`
+                      : ""
+              })`
+            : `${runtime.visionDevice.toUpperCase()} · ${runtime.softTokens} tokens${
+                  runtime.lastImageMs !== undefined
+                      ? ` · ${runtime.lastImageMs} ms`
+                      : ""
+              }`
+        : "Idle (unloaded · GPU on indexing)";
     const textEngineSummary = runtime
-        ? `${runtime.textDevice.toUpperCase()}${
-              runtime.lastTextMs !== undefined ? ` · ${runtime.lastTextMs} ms` : ""
-          }`
-        : "FP32 (CUDA / CPU on search)";
+        ? runtime.textDevice === "idle"
+            ? `CPU only (unloaded${
+                  runtime.lastTextMs !== undefined
+                      ? ` · last ${runtime.lastTextMs} ms`
+                      : ""
+              })`
+            : `CPU only${
+                  runtime.lastTextMs !== undefined
+                      ? ` · ${runtime.lastTextMs} ms`
+                      : ""
+              }`
+        : "CPU only (loads on search)";
 
     const confirmDisableML = () =>
         showMiniDialog({

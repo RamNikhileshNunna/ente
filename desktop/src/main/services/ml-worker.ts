@@ -1,8 +1,8 @@
 import { expose } from "comlink";
 import { net } from "electron/main";
 import { existsSync, statSync } from "fs";
+import { fork, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import * as ort from "onnxruntime-node";
 import { z } from "zod";
@@ -10,6 +10,19 @@ import log from "../log-worker";
 import { messagePortMainEndpoint } from "../utils/comlink";
 import { wait } from "../utils/common";
 import { writeStream } from "../utils/stream";
+import type {
+    ClipImageWorkerRequest,
+    EncodeImageWorkerResponse,
+} from "./ml-clip-cuda-worker";
+import {
+    BOS_TOKEN_ID,
+    EOS_TOKEN_ID,
+    GEMMA2_SOFT_TOKEN_BUDGET_CPU,
+    GEMMA2_SOFT_TOKEN_BUDGETS_CUDA,
+    createInferenceSessionWithDevice,
+    interactiveCpuThreads,
+    l2NormalizeFloat32,
+} from "./ml-gemma2-common";
 import { fsStatMtime } from "./fs";
 
 // require(paths.addon) loads this module; the import supplies only its types.
@@ -23,9 +36,6 @@ process.on("uncaughtException", (e, origin) => log.error(origin, e));
 process.parentPort.once("message", (e) => {
     const { mlNativePaths } = parseInitData(e.data);
     loadMLNative(mlNativePaths);
-    void cachedCLIPTextRuntime().catch((err: unknown) => {
-        log.warn("Failed to pre-warm EmbeddingGemma 2 text runtime", err);
-    });
 
     expose(
         {
@@ -152,10 +162,34 @@ const ensureMLRuntime = (
     _preparedRuntimeKey = key;
 };
 
-export const releaseMLRuntime = () => {
-    if (!_native) return;
-    _native.releaseMlRuntime();
-    _preparedRuntimeKey = undefined;
+const CLIP_IMAGE_IDLE_RELEASE_MS = 15_000;
+const TEXT_RUNTIME_IDLE_RELEASE_MS = 30_000;
+const NATIVE_IDLE_RELEASE_MS = 15_000;
+
+let _nativeIdleTimer: ReturnType<typeof setTimeout> | undefined;
+
+const scheduleNativeIdleRelease = () => {
+    if (_nativeIdleTimer) clearTimeout(_nativeIdleTimer);
+    _nativeIdleTimer = setTimeout(() => {
+        _nativeIdleTimer = undefined;
+        if (_native) {
+            _native.releaseMlRuntime();
+            _preparedRuntimeKey = undefined;
+        }
+    }, NATIVE_IDLE_RELEASE_MS);
+    _nativeIdleTimer.unref?.();
+};
+
+export const releaseMLRuntime = async () => {
+    if (_nativeIdleTimer) {
+        clearTimeout(_nativeIdleTimer);
+        _nativeIdleTimer = undefined;
+    }
+    if (_native) {
+        _native.releaseMlRuntime();
+        _preparedRuntimeKey = undefined;
+    }
+    await Promise.all([releaseClipImageWorker(), releaseTextRuntimes()]);
 };
 
 export interface MLWorkerAnalyzeImageRequest {
@@ -186,6 +220,10 @@ export const analyzeImage = async (req: MLWorkerAnalyzeImageRequest) => {
 
     let nativeResult: MLNativeModule.AnalyzeImageResult | undefined;
     if (req.runFaces || req.runPets) {
+        if (_nativeIdleTimer) {
+            clearTimeout(_nativeIdleTimer);
+            _nativeIdleTimer = undefined;
+        }
         const modelPaths = await indexingModelPaths(
             req.runFaces,
             false,
@@ -201,6 +239,7 @@ export const analyzeImage = async (req: MLWorkerAnalyzeImageRequest) => {
             generateFaceCrops: req.generateFaceCrops,
             modelPaths,
         });
+        scheduleNativeIdleRelease();
     } else if (!req.runClip) {
         const modelPaths = emptyModelPaths();
         return {
@@ -385,335 +424,166 @@ const areCLIPQ4TextAssetsReadyLocally = (): boolean =>
     hasValidLocalAsset(GEMMA2_Q4_TEXT_MODEL_DATA) &&
     hasValidLocalAsset(GEMMA2_TOKENIZER);
 
-interface ActiveInferenceSession {
-    session: ort.InferenceSession;
-    device: "cuda" | "cpu";
-}
-
-const interactiveCpuThreads = () =>
-    Math.min(8, Math.max(2, Math.floor(os.cpus().length / 2)));
-
-const createInferenceSessionWithDevice = async (
-    modelPath: string,
-    { preferCuda = true, cpuThreads = 1 } = {},
-): Promise<ActiveInferenceSession> => {
-    const modelLabel = path.basename(modelPath);
-    if (preferCuda && process.env.ENTE_DISABLE_CUDA !== "1") {
-        try {
-            const session = await ort.InferenceSession.create(modelPath, {
-                executionProviders: ["cuda"],
-                logSeverityLevel: 3,
-            });
-            log.info(`ONNX CUDA session active for ${modelLabel}`);
-            return { session, device: "cuda" };
-        } catch (err) {
-            log.warn(
-                `CUDA ONNX session unavailable for ${modelLabel}, falling back to CPU`,
-                err,
-            );
-        }
-    }
-
-    const session = await ort.InferenceSession.create(modelPath, {
-        executionProviders: ["cpu"],
-        intraOpNumThreads: cpuThreads,
-        enableCpuMemArena: cpuThreads > 1,
-        logSeverityLevel: 3,
-    });
-    log.info(
-        `ONNX CPU session active for ${modelLabel} (${cpuThreads} threads)`,
-    );
-    return { session, device: "cpu" };
-};
-
-const GEMMA2_PATCH_SIZE = 16;
-const GEMMA2_POOLING_KERNEL = 3;
-const GEMMA2_SOFT_TOKEN_BUDGETS_CUDA = [1120, 560, 280] as const;
-const GEMMA2_SOFT_TOKEN_BUDGET_CPU = 280;
-const BOS_TOKEN_ID = 2;
-const EOS_TOKEN_ID = 1;
-const BOI_TOKEN_ID = 255999n;
-const IMAGE_TOKEN_ID = 258880n;
-const EOI_TOKEN_ID = 258882n;
 const QUERY_PREFIX = "task: search result | query: ";
 
-const gemma2AspectRatioPreservingSize = (
-    height: number,
-    width: number,
-    maxSoftTokens: number,
-): { targetHeight: number; targetWidth: number; maxPatches: number } => {
-    if (height <= 0 || width <= 0) {
-        throw new Error(`Invalid image dimensions: ${width}x${height}`);
-    }
-    const maxPatches =
-        maxSoftTokens * GEMMA2_POOLING_KERNEL * GEMMA2_POOLING_KERNEL;
-    const totalPx = height * width;
-    const targetPx = maxPatches * GEMMA2_PATCH_SIZE * GEMMA2_PATCH_SIZE;
-    const factor = Math.sqrt(targetPx / totalPx);
-    const idealHeight = factor * height;
-    const idealWidth = factor * width;
-    const sideMult = GEMMA2_POOLING_KERNEL * GEMMA2_PATCH_SIZE;
-
-    let targetHeight = Math.floor(idealHeight / sideMult) * sideMult;
-    let targetWidth = Math.floor(idealWidth / sideMult) * sideMult;
-
-    if (targetHeight === 0 && targetWidth === 0) {
-        throw new Error(
-            `Resized Gemma2 image collapsed to 0x0 from ${width}x${height}`,
-        );
-    }
-
-    const maxSideLength =
-        Math.floor(
-            maxPatches / (GEMMA2_POOLING_KERNEL * GEMMA2_POOLING_KERNEL),
-        ) * sideMult;
-    if (targetHeight === 0) {
-        targetHeight = sideMult;
-        targetWidth = Math.min(
-            Math.floor(width / height) * sideMult,
-            maxSideLength,
-        );
-    } else if (targetWidth === 0) {
-        targetWidth = sideMult;
-        targetHeight = Math.min(
-            Math.floor(height / width) * sideMult,
-            maxSideLength,
-        );
-    }
-
-    return { targetHeight, targetWidth, maxPatches };
+const ortLogger = {
+    info: (msg: string) => log.info(msg),
+    warn: (msg: string, err?: unknown) => log.warn(msg, err),
 };
 
-const cubicKernelWeight = (x: number): number => {
-    const ax = Math.abs(x);
-    if (ax < 1) {
-        return (1.5 * ax - 2.5) * ax * ax + 1;
-    }
-    if (ax < 2) {
-        return ((-0.5 * ax + 2.5) * ax - 4) * ax + 2;
-    }
-    return 0;
-};
-
-interface ResampleWeights {
-    starts: Int32Array;
-    counts: Int32Array;
-    weights: Float32Array;
-    stride: number;
+interface PendingImageEncode {
+    resolve: (res: EncodeImageWorkerResponse) => void;
+    reject: (err: Error) => void;
 }
 
-const buildAntialiasedBicubicWeights = (
-    srcSize: number,
-    dstSize: number,
-): ResampleWeights => {
-    const scale = srcSize / dstSize;
-    const filterScale = scale > 1 ? scale : 1;
-    const support = 2 * filterScale;
-    const stride = Math.ceil(support * 2) + 2;
-    const starts = new Int32Array(dstSize);
-    const counts = new Int32Array(dstSize);
-    const weights = new Float32Array(dstSize * stride);
-
-    for (let dstIdx = 0; dstIdx < dstSize; dstIdx++) {
-        const center = (dstIdx + 0.5) * scale - 0.5;
-        let xmin = Math.floor(center - support + 0.5);
-        if (xmin < 0) xmin = 0;
-        let xmax = Math.ceil(center + support + 0.5);
-        if (xmax > srcSize) xmax = srcSize;
-        const count = Math.max(1, xmax - xmin);
-        starts[dstIdx] = xmin;
-        counts[dstIdx] = count;
-
-        let weightSum = 0;
-        const base = dstIdx * stride;
-        for (let k = 0; k < count; k++) {
-            const w = cubicKernelWeight((xmin + k - center) / filterScale);
-            weights[base + k] = w;
-            weightSum += w;
-        }
-        const inv = weightSum !== 0 ? 1 / weightSum : 1;
-        for (let k = 0; k < count; k++) {
-            weights[base + k] = weights[base + k]! * inv;
-        }
-    }
-
-    return { starts, counts, weights, stride };
-};
-
-export const preprocessGemma2ImageRgb = (
-    rgb: Uint8Array,
-    srcWidth: number,
-    srcHeight: number,
-    maxSoftTokens: number,
-): {
-    pixelValues: Float32Array;
-    positionIds: BigInt64Array;
-    maxPatches: number;
-    numSoftTokens: number;
-} => {
-    const { targetHeight, targetWidth, maxPatches } =
-        gemma2AspectRatioPreservingSize(srcHeight, srcWidth, maxSoftTokens);
-
-    let resizedRgb: Uint8Array;
-    if (targetWidth === srcWidth && targetHeight === srcHeight) {
-        resizedRgb = rgb;
-    } else {
-        const horiz = buildAntialiasedBicubicWeights(srcWidth, targetWidth);
-        const vert = buildAntialiasedBicubicWeights(srcHeight, targetHeight);
-        const tmp = new Float32Array(srcHeight * targetWidth * 3);
-
-        for (let y = 0; y < srcHeight; y++) {
-            const srcRowOffset = y * srcWidth * 3;
-            const tmpRowOffset = y * targetWidth * 3;
-            for (let x = 0; x < targetWidth; x++) {
-                const start = horiz.starts[x]!;
-                const count = horiz.counts[x]!;
-                const wBase = x * horiz.stride;
-                let r = 0,
-                    g = 0,
-                    b = 0;
-                for (let k = 0; k < count; k++) {
-                    const w = horiz.weights[wBase + k]!;
-                    const sIdx = srcRowOffset + (start + k) * 3;
-                    r += rgb[sIdx]! * w;
-                    g += rgb[sIdx + 1]! * w;
-                    b += rgb[sIdx + 2]! * w;
-                }
-                const dIdx = tmpRowOffset + x * 3;
-                tmp[dIdx] = r;
-                tmp[dIdx + 1] = g;
-                tmp[dIdx + 2] = b;
-            }
-        }
-
-        resizedRgb = new Uint8Array(targetHeight * targetWidth * 3);
-        for (let y = 0; y < targetHeight; y++) {
-            const start = vert.starts[y]!;
-            const count = vert.counts[y]!;
-            const wBase = y * vert.stride;
-            const dstRowOffset = y * targetWidth * 3;
-            for (let x = 0; x < targetWidth; x++) {
-                let r = 0,
-                    g = 0,
-                    b = 0;
-                for (let k = 0; k < count; k++) {
-                    const w = vert.weights[wBase + k]!;
-                    const sIdx = ((start + k) * targetWidth + x) * 3;
-                    r += tmp[sIdx]! * w;
-                    g += tmp[sIdx + 1]! * w;
-                    b += tmp[sIdx + 2]! * w;
-                }
-                const dIdx = dstRowOffset + x * 3;
-                resizedRgb[dIdx] = Math.max(0, Math.min(255, Math.round(r)));
-                resizedRgb[dIdx + 1] = Math.max(
-                    0,
-                    Math.min(255, Math.round(g)),
-                );
-                resizedRgb[dIdx + 2] = Math.max(
-                    0,
-                    Math.min(255, Math.round(b)),
-                );
-            }
-        }
-    }
-
-    const patchesH = targetHeight / GEMMA2_PATCH_SIZE;
-    const patchesW = targetWidth / GEMMA2_PATCH_SIZE;
-    const activePatches = patchesH * patchesW;
-    const numSoftTokens =
-        activePatches / (GEMMA2_POOLING_KERNEL * GEMMA2_POOLING_KERNEL);
-    const patchDim = GEMMA2_PATCH_SIZE * GEMMA2_PATCH_SIZE * 3;
-    const pixelValues = new Float32Array(maxPatches * patchDim);
-    const positionIds = new BigInt64Array(maxPatches * 2).fill(-1n);
-    const inv255 = 1 / 255;
-
-    for (let py = 0; py < patchesH; py++) {
-        for (let px = 0; px < patchesW; px++) {
-            const patchIdx = py * patchesW + px;
-            positionIds[patchIdx * 2] = BigInt(px);
-            positionIds[patchIdx * 2 + 1] = BigInt(py);
-            const dstBase = patchIdx * patchDim;
-            for (let dy = 0; dy < GEMMA2_PATCH_SIZE; dy++) {
-                const imgY = py * GEMMA2_PATCH_SIZE + dy;
-                for (let dx = 0; dx < GEMMA2_PATCH_SIZE; dx++) {
-                    const imgX = px * GEMMA2_PATCH_SIZE + dx;
-                    const srcPx = (imgY * targetWidth + imgX) * 3;
-                    const dstPx = dstBase + (dy * GEMMA2_PATCH_SIZE + dx) * 3;
-                    pixelValues[dstPx] = resizedRgb[srcPx]! * inv255;
-                    pixelValues[dstPx + 1] = resizedRgb[srcPx + 1]! * inv255;
-                    pixelValues[dstPx + 2] = resizedRgb[srcPx + 2]! * inv255;
-                }
-            }
-        }
-    }
-
-    return { pixelValues, positionIds, maxPatches, numSoftTokens };
-};
-
-interface CLIPImageRuntime {
-    visionSession: ort.InferenceSession;
-    visionDevice: "cuda" | "cpu";
-    modelSession: ort.InferenceSession;
-    modelDevice: "cuda" | "cpu";
-}
-
-let _clipImageRuntimePromise: Promise<CLIPImageRuntime> | undefined;
+let _clipImageChild: ChildProcess | undefined;
+let _clipImagePending = new Map<number, PendingImageEncode>();
+let _clipImageNextReqId = 1;
+let _clipImageIdleTimer: ReturnType<typeof setTimeout> | undefined;
 let _clipImageInferenceQueue: Promise<unknown> = Promise.resolve();
 let _cudaSoftTokenBudgetIndex = 0;
 let _lastVisionDevice: "cuda" | "cpu" | undefined;
-let _lastTextDevice: "cuda" | "cpu" | undefined;
 let _lastTextPrecision: "FP32" | "Q4" = "FP32";
 let _lastImageMs: number | undefined;
 let _lastTextMs: number | undefined;
 
 export const getCLIPRuntimeStatus = async () => {
     const softTokens =
-        _lastVisionDevice === "cpu" || _lastTextDevice === "cpu"
+        _lastVisionDevice === "cpu"
             ? GEMMA2_SOFT_TOKEN_BUDGET_CPU
             : (GEMMA2_SOFT_TOKEN_BUDGETS_CUDA[_cudaSoftTokenBudgetIndex] ??
               GEMMA2_SOFT_TOKEN_BUDGET_CPU);
     return {
         model: `EmbeddingGemma 2 (${_lastTextPrecision})`,
-        textDevice: _lastTextDevice ?? ("loading" as const),
-        visionDevice: _lastVisionDevice ?? _lastTextDevice ?? ("idle" as const),
+        textDevice:
+            _textRuntimeLoaded || _q4TextRuntimeLoaded
+                ? ("cpu" as const)
+                : ("idle" as const),
+        visionDevice: _clipImageChild
+            ? (_lastVisionDevice ?? ("cuda" as const))
+            : ("idle" as const),
         softTokens,
         lastImageMs: _lastImageMs,
         lastTextMs: _lastTextMs,
     };
 };
 
-const cachedCLIPImageRuntime = (): Promise<CLIPImageRuntime> =>
-    (_clipImageRuntimePromise ??= (async () => {
-        await cleanupOldGemmaAssetsIfNeeded();
-        const [visionPath, , textRuntime] = await Promise.all([
-            ensureAsset(GEMMA2_VISION_MODEL),
-            ensureAsset(GEMMA2_VISION_MODEL_DATA),
-            cachedCLIPTextRuntime(),
-        ]);
-        const vision = await createInferenceSessionWithDevice(visionPath, {
-            preferCuda: true,
-            cpuThreads: interactiveCpuThreads(),
-        });
-        _lastVisionDevice = vision.device;
-        return {
-            visionSession: vision.session,
-            visionDevice: vision.device,
-            modelSession: textRuntime.session,
-            modelDevice: textRuntime.device,
-        };
-    })().catch((e: unknown) => {
-        _clipImageRuntimePromise = undefined;
-        throw e;
-    }));
-
-const isCudaOomError = (error: unknown): boolean => {
-    const msg = error instanceof Error ? error.message : String(error);
-    return (
-        msg.includes("BFCArena") ||
-        msg.includes("out of memory") ||
-        msg.includes("AllocateRawInternal")
-    );
+const rejectPendingClipImageRequests = (reason: string) => {
+    for (const [id, pending] of _clipImagePending) {
+        pending.reject(new Error(reason));
+        _clipImagePending.delete(id);
+    }
 };
+
+const ensureClipImageChild = (): ChildProcess => {
+    if (_clipImageChild && _clipImageChild.connected) {
+        return _clipImageChild;
+    }
+
+    const workerScript = path.join(__dirname, "ml-clip-cuda-worker.js");
+    const child = fork(workerScript, [], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        serialization: "advanced",
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+
+    child.stdout?.on("data", (chunk: Buffer) =>
+        log.info(`[ml-clip-cuda] ${String(chunk).trimEnd()}`),
+    );
+    child.stderr?.on("data", (chunk: Buffer) =>
+        log.warn(`[ml-clip-cuda] ${String(chunk).trimEnd()}`),
+    );
+    child.on("message", (msg: EncodeImageWorkerResponse) => {
+        if (!msg || typeof msg.id !== "number") return;
+        const pending = _clipImagePending.get(msg.id);
+        if (!pending) return;
+        _clipImagePending.delete(msg.id);
+        pending.resolve(msg);
+    });
+    child.on("exit", (code, signal) => {
+        if (_clipImageChild === child) {
+            _clipImageChild = undefined;
+        }
+        rejectPendingClipImageRequests(
+            `CLIP CUDA worker exited unexpectedly (code=${code}, signal=${signal})`,
+        );
+    });
+    child.on("error", (err) => {
+        if (_clipImageChild === child) {
+            _clipImageChild = undefined;
+        }
+        rejectPendingClipImageRequests(
+            `CLIP CUDA worker error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+    });
+
+    _clipImageChild = child;
+    return child;
+};
+
+const releaseClipImageWorker = async () => {
+    if (_clipImageIdleTimer) {
+        clearTimeout(_clipImageIdleTimer);
+        _clipImageIdleTimer = undefined;
+    }
+    const child = _clipImageChild;
+    if (!child) return;
+    _clipImageChild = undefined;
+    rejectPendingClipImageRequests("CLIP CUDA worker released");
+
+    await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+        };
+        child.once("exit", finish);
+        try {
+            if (child.connected) {
+                const msg: ClipImageWorkerRequest = { type: "release" };
+                child.send(msg);
+            }
+        } catch {
+            // Fall through to force kill.
+        }
+        const forceTimer = setTimeout(() => {
+            try {
+                child.kill("SIGKILL");
+            } catch {
+                // Ignore if already exited.
+            }
+            finish();
+        }, 500);
+        forceTimer.unref?.();
+    });
+};
+
+const scheduleClipImageIdleRelease = () => {
+    if (_clipImageIdleTimer) clearTimeout(_clipImageIdleTimer);
+    _clipImageIdleTimer = setTimeout(() => {
+        _clipImageIdleTimer = undefined;
+        void releaseClipImageWorker().catch((err: unknown) => {
+            log.warn("Failed to release idle CLIP CUDA worker", err);
+        });
+    }, CLIP_IMAGE_IDLE_RELEASE_MS);
+    _clipImageIdleTimer.unref?.();
+};
+
+const killClipImageWorkerSynchronously = () => {
+    if (_clipImageChild) {
+        try {
+            _clipImageChild.kill("SIGKILL");
+        } catch {
+            // Ignore exit errors.
+        }
+        _clipImageChild = undefined;
+    }
+};
+
+process.once("exit", killClipImageWorkerSynchronously);
+process.once("SIGTERM", killClipImageWorkerSynchronously);
+process.once("SIGINT", killClipImageWorkerSynchronously);
 
 const enqueueCLIPImageInference = <T>(task: () => Promise<T>): Promise<T> => {
     const next = _clipImageInferenceQueue.then(task, task);
@@ -727,98 +597,64 @@ const computeGemma2ImageEmbeddingRgb = async (
     height: number,
 ): Promise<Float32Array<ArrayBuffer>> => {
     return enqueueCLIPImageInference(async () => {
-        const runtime = await cachedCLIPImageRuntime();
-        const useCuda =
-            runtime.visionDevice === "cuda" && runtime.modelDevice === "cuda";
-        const budgets = useCuda
-            ? GEMMA2_SOFT_TOKEN_BUDGETS_CUDA.slice(_cudaSoftTokenBudgetIndex)
-            : [GEMMA2_SOFT_TOKEN_BUDGET_CPU];
-        const emptyFeatures = new Float32Array(0);
-        const emptyTensor = new ort.Tensor("float32", emptyFeatures, [0, 512]);
+        if (_clipImageIdleTimer) {
+            clearTimeout(_clipImageIdleTimer);
+            _clipImageIdleTimer = undefined;
+        }
+        await cleanupOldGemmaAssetsIfNeeded();
+        const [visionPath, , modelPath] = await Promise.all([
+            ensureAsset(GEMMA2_VISION_MODEL),
+            ensureAsset(GEMMA2_VISION_MODEL_DATA),
+            ensureAsset(GEMMA2_TEXT_MODEL),
+            ensureAsset(GEMMA2_TEXT_MODEL_DATA),
+        ]);
 
-        let lastError: unknown;
-        for (let b = 0; b < budgets.length; b++) {
-            const maxSoftTokens = budgets[b]!;
-            const { pixelValues, positionIds, maxPatches } =
-                preprocessGemma2ImageRgb(rgb, width, height, maxSoftTokens);
-            const t = Date.now();
-            try {
-                const visionOut = await runtime.visionSession.run({
-                    pixel_values: new ort.Tensor("float32", pixelValues, [
-                        1,
-                        maxPatches,
-                        768,
-                    ]),
-                    pixel_position_ids: new ort.Tensor("int64", positionIds, [
-                        1,
-                        maxPatches,
-                        2,
-                    ]),
-                });
-                const imageFeatures =
-                    visionOut.image_features ?? Object.values(visionOut)[0];
-                if (!imageFeatures) {
-                    throw new Error(
-                        "EmbeddingGemma 2 vision encoder produced no output tensor",
-                    );
-                }
-                const numTokens = imageFeatures.dims[0] ?? 0;
-                const inputIds = new BigInt64Array(numTokens + 4);
-                inputIds[0] = BigInt(BOS_TOKEN_ID);
-                inputIds[1] = BOI_TOKEN_ID;
-                inputIds.fill(IMAGE_TOKEN_ID, 2, 2 + numTokens);
-                inputIds[2 + numTokens] = EOI_TOKEN_ID;
-                inputIds[3 + numTokens] = BigInt(EOS_TOKEN_ID);
-                const attentionMask = new BigInt64Array(inputIds.length).fill(
-                    1n,
-                );
+        const child = ensureClipImageChild();
+        const id = _clipImageNextReqId++;
 
-                const modelOut = await runtime.modelSession.run({
-                    input_ids: new ort.Tensor("int64", inputIds, [
-                        1,
-                        inputIds.length,
-                    ]),
-                    attention_mask: new ort.Tensor("int64", attentionMask, [
-                        1,
-                        inputIds.length,
-                    ]),
-                    image_features: imageFeatures,
-                    video_features: emptyTensor,
-                    audio_features: emptyTensor,
+        const response = await new Promise<EncodeImageWorkerResponse>(
+            (resolve, reject) => {
+                _clipImagePending.set(id, { resolve, reject });
+                const req: ClipImageWorkerRequest = {
+                    type: "encode-image",
+                    id,
+                    visionPath,
+                    modelPath,
+                    rgb,
+                    width,
+                    height,
+                    cudaBudgetIndex: _cudaSoftTokenBudgetIndex,
+                };
+                child.send(req, (err) => {
+                    if (err) {
+                        _clipImagePending.delete(id);
+                        reject(err);
+                    }
                 });
-                const outputTensor =
-                    modelOut.sentence_embedding ?? Object.values(modelOut)[0];
-                if (!outputTensor) {
-                    throw new Error(
-                        "EmbeddingGemma 2 session produced no output tensor",
-                    );
-                }
-                const elapsedMs = Date.now() - t;
-                _lastVisionDevice = runtime.visionDevice;
-                _lastImageMs = elapsedMs;
-                log.debugString(
-                    `ONNX/EmbeddingGemma2 FP32 image (${maxSoftTokens} tokens, ${runtime.visionDevice}) took ${elapsedMs} ms`,
-                );
-                return l2NormalizeFloat32(outputTensor.data as Float32Array);
-            } catch (err) {
-                lastError = err;
-                if (useCuda && isCudaOomError(err) && b + 1 < budgets.length) {
-                    _cudaSoftTokenBudgetIndex = Math.min(
-                        GEMMA2_SOFT_TOKEN_BUDGETS_CUDA.length - 1,
-                        _cudaSoftTokenBudgetIndex + 1,
-                    );
-                    log.warn(
-                        `Reducing EmbeddingGemma 2 CUDA soft tokens after allocation failure to ${budgets[b + 1]}`,
-                    );
-                    continue;
-                }
-                throw err;
-            }
+            },
+        );
+
+        scheduleClipImageIdleRelease();
+
+        if (response.error || !response.embedding) {
+            throw new Error(
+                response.error ??
+                    "CLIP CUDA worker failed to return an image embedding",
+            );
         }
 
-        throw lastError instanceof Error
-            ? lastError
-            : new Error("Failed to compute EmbeddingGemma 2 image embedding");
+        if (typeof response.cudaBudgetIndex === "number") {
+            _cudaSoftTokenBudgetIndex = response.cudaBudgetIndex;
+        }
+        _lastVisionDevice = response.device ?? "cuda";
+        _lastImageMs = response.elapsedMs;
+        log.debugString(
+            `ONNX/EmbeddingGemma2 FP32 image (${response.softTokens ?? GEMMA2_SOFT_TOKEN_BUDGET_CPU} tokens, ${_lastVisionDevice}) took ${response.elapsedMs ?? 0} ms`,
+        );
+
+        const out = new Float32Array(response.embedding.length);
+        out.set(response.embedding);
+        return out;
     });
 };
 
@@ -970,13 +806,51 @@ class Gemma2Tokenizer {
 
 interface CLIPTextRuntime {
     session: ort.InferenceSession;
-    device: "cuda" | "cpu";
+    device: "cpu";
     tokenizer: Gemma2Tokenizer;
 }
 
 let _clipTextRuntimePromise: Promise<CLIPTextRuntime> | undefined;
 let _clipQ4TextRuntimePromise: Promise<CLIPTextRuntime> | undefined;
+let _textRuntimeLoaded = false;
+let _q4TextRuntimeLoaded = false;
+let _textIdleTimer: ReturnType<typeof setTimeout> | undefined;
 
+const releaseTextRuntimes = async () => {
+    if (_textIdleTimer) {
+        clearTimeout(_textIdleTimer);
+        _textIdleTimer = undefined;
+    }
+    const fp32Promise = _clipTextRuntimePromise;
+    const q4Promise = _clipQ4TextRuntimePromise;
+    _clipTextRuntimePromise = undefined;
+    _clipQ4TextRuntimePromise = undefined;
+    _textRuntimeLoaded = false;
+    _q4TextRuntimeLoaded = false;
+
+    const results = await Promise.allSettled([
+        fp32Promise?.then((rt) => rt.session.release()),
+        q4Promise?.then((rt) => rt.session.release()),
+    ]);
+    for (const r of results) {
+        if (r.status === "rejected") {
+            log.warn("Error releasing text query ONNX session", r.reason);
+        }
+    }
+};
+
+const scheduleTextRuntimeIdleRelease = () => {
+    if (_textIdleTimer) clearTimeout(_textIdleTimer);
+    _textIdleTimer = setTimeout(() => {
+        _textIdleTimer = undefined;
+        void releaseTextRuntimes();
+    }, TEXT_RUNTIME_IDLE_RELEASE_MS);
+    _textIdleTimer.unref?.();
+};
+
+/**
+ * Load the FP32 EmbeddingGemma 2 query encoder strictly on CPU (never CUDA).
+ */
 const cachedCLIPTextRuntime = (): Promise<CLIPTextRuntime> =>
     (_clipTextRuntimePromise ??= (async () => {
         await cleanupOldGemmaAssetsIfNeeded();
@@ -987,20 +861,22 @@ const cachedCLIPTextRuntime = (): Promise<CLIPTextRuntime> =>
         ]);
         const [active, tokenizer] = await Promise.all([
             createInferenceSessionWithDevice(modelPath, {
-                preferCuda: true,
+                preferCuda: false,
                 cpuThreads: interactiveCpuThreads(),
+                logger: ortLogger,
             }),
             Gemma2Tokenizer.fromTokenizerJsonPath(tokenizerPath),
         ]);
-        _lastTextDevice = active.device;
         _lastTextPrecision = "FP32";
+        _textRuntimeLoaded = true;
         return {
             session: active.session,
-            device: active.device,
+            device: "cpu" as const,
             tokenizer,
         };
     })().catch((e: unknown) => {
         _clipTextRuntimePromise = undefined;
+        _textRuntimeLoaded = false;
         throw e;
     }));
 
@@ -1010,35 +886,29 @@ const cachedCLIPQ4TextRuntime = (): Promise<CLIPTextRuntime> =>
         const tokenizerPath = modelSavePath(GEMMA2_TOKENIZER.localRelativePath);
         const [active, tokenizer] = await Promise.all([
             createInferenceSessionWithDevice(modelPath, {
-                preferCuda: true,
+                preferCuda: false,
                 cpuThreads: interactiveCpuThreads(),
+                logger: ortLogger,
             }),
             Gemma2Tokenizer.fromTokenizerJsonPath(tokenizerPath),
         ]);
+        _q4TextRuntimeLoaded = true;
         return {
             session: active.session,
-            device: active.device,
+            device: "cpu" as const,
             tokenizer,
         };
     })().catch((e: unknown) => {
         _clipQ4TextRuntimePromise = undefined;
+        _q4TextRuntimeLoaded = false;
         throw e;
     }));
 
-const l2NormalizeFloat32 = (vec: Float32Array): Float32Array<ArrayBuffer> => {
-    let sumSq = 0;
-    for (const v of vec) {
-        sumSq += v * v;
-    }
-    const invNorm = sumSq > 0 ? 1 / Math.sqrt(sumSq) : 1;
-    const out = new Float32Array(vec.length);
-    for (let i = 0; i < vec.length; i++) {
-        out[i] = vec[i]! * invNorm;
-    }
-    return out;
-};
-
 export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
+    if (_textIdleTimer) {
+        clearTimeout(_textIdleTimer);
+        _textIdleTimer = undefined;
+    }
     const runtime = areCLIPTextAssetsReadyLocally()
         ? await cachedCLIPTextRuntime()
         : await Promise.race([
@@ -1052,7 +922,6 @@ export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
     if (!activeRuntime && areCLIPQ4TextAssetsReadyLocally()) {
         activeRuntime = await cachedCLIPQ4TextRuntime();
         _lastTextPrecision = "Q4";
-        _lastTextDevice = activeRuntime.device;
     }
 
     if (!activeRuntime) {
@@ -1063,7 +932,6 @@ export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
     }
 
     const { session, tokenizer } = activeRuntime;
-    _lastTextDevice = activeRuntime.device;
     const formatted = formatGemma2SearchQuery(text);
     const tokenIds = tokenizer.tokenize(formatted);
     const seqLen = tokenIds.length;
@@ -1083,7 +951,10 @@ export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
     const results = await session.run(feeds);
     const elapsedMs = Date.now() - t;
     _lastTextMs = elapsedMs;
-    log.debugString(`ONNX/EmbeddingGemma2 text embedding took ${elapsedMs} ms`);
+    scheduleTextRuntimeIdleRelease();
+    log.debugString(
+        `ONNX/EmbeddingGemma2 CPU text embedding took ${elapsedMs} ms`,
+    );
     const outputTensor =
         results.sentence_embedding ?? Object.values(results)[0];
     if (!outputTensor) {

@@ -212,37 +212,36 @@ function load(name) {
     assert.equal(requested.length, 1);
 
     const vec4 = Array.from({ length: 768 }, (_, i) => (i === 2 ? 1 : 0));
+    let releaseCalls = 0;
     worker.electron = {
         getCLIPRuntimeStatus: async () => ({
-            model: "EmbeddingGemma 2",
-            imagePrecision: "fp32",
-            textPrecision: "fp32",
-            imageExecutionProvider: "cuda",
-            textExecutionProvider: "cuda",
-            lastImageTokenBudget: 1120,
+            model: "EmbeddingGemma 2 (FP32)",
+            textDevice: "cpu",
+            visionDevice: "cuda",
+            softTokens: 1120,
             lastImageMs: 638,
-            lastTextMs: 18,
-            imageModelPresent: true,
-            textFp32ModelPresent: true,
-            textQ4ModelPresent: true,
-            tokenizerPresent: true,
+            lastTextMs: 16,
         }),
         analyzeImage: async ({ runClip }) => ({
             decodedImageSize: { width: 48, height: 48 },
             appliedOrientation: false,
             clip: runClip ? { embedding: Float32Array.from(vec4) } : undefined,
         }),
-        releaseMLRuntime: async () => {},
+        releaseMLRuntime: async () => {
+            releaseCalls++;
+        },
     };
     const runtimeStatus = await worker.getRuntimeStatus();
-    assert.equal(runtimeStatus.model, "EmbeddingGemma 2");
-    assert.equal(runtimeStatus.imageExecutionProvider, "cuda");
-    assert.equal(runtimeStatus.lastImageTokenBudget, 1120);
+    assert.equal(runtimeStatus.model, "EmbeddingGemma 2 (FP32)");
+    assert.equal(runtimeStatus.textDevice, "cpu");
+    assert.equal(runtimeStatus.visionDevice, "cuda");
+    assert.equal(runtimeStatus.softTokens, 1120);
     worker.state = "idle";
     nextIndexableIDs = [4];
     const processedCount = await worker.index();
     clearTimeout(worker.idleTimeout);
     assert.equal(processedCount, 1);
+    assert.equal(releaseCalls, 1);
     assert.equal(worker.activity.stage, "idle");
     assert.equal(uploadedMLData.get(4).updatedAt, 42);
     assert.equal(uploadedMLData.get(4).raw.custom.keep, 1);
@@ -359,16 +358,10 @@ function load(name) {
                         state: Promise.resolve("idle"),
                         activity: Promise.resolve({ stage: "idle", activeItemsCount: 0 }),
                         getRuntimeStatus: async () => ({
-                            model: "EmbeddingGemma 2",
-                            imagePrecision: "fp32",
-                            textPrecision: "fp32",
-                            imageExecutionProvider: "cuda",
-                            textExecutionProvider: "cuda",
-                            lastImageTokenBudget: 1120,
-                            imageModelPresent: true,
-                            textFp32ModelPresent: true,
-                            textQ4ModelPresent: true,
-                            tokenizerPresent: true,
+                            model: "EmbeddingGemma 2 (FP32)",
+                            textDevice: "idle",
+                            visionDevice: "idle",
+                            softTokens: 1120,
                         }),
                     });
                 }

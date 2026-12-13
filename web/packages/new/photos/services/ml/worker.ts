@@ -226,12 +226,13 @@ export class MLWorker {
         this.state = "idle";
         this.idleDuration = Math.min(this.idleDuration * 2, idleDurationMax);
         this.idleTimeout = setTimeout(scheduleTick, this.idleDuration * 1000);
-        this.delegate?.workerDidUpdateStatus();
 
-        // Native sessions retain the model memory while idle.
-        void this.electron?.releaseMLRuntime().catch((e: unknown) => {
+        // Unload ONNX CUDA/CPU sessions immediately when indexing completes so
+        // system RAM and GPU VRAM return to 0 MiB while idle.
+        await this.electron?.releaseMLRuntime().catch((e: unknown) => {
             log.warn("Failed to release the native ML runtime", e);
         });
+        this.delegate?.workerDidUpdateStatus();
 
         this.resolvePendingIndexRequests();
     }

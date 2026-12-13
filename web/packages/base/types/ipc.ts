@@ -141,7 +141,7 @@ export type UtilityProcessType = "ml";
 
 export interface CLIPRuntimeStatus {
     model: string;
-    textDevice: "cuda" | "cpu" | "loading";
+    textDevice: "cpu" | "idle" | "loading";
     visionDevice: "cuda" | "cpu" | "idle";
     softTokens: number;
     lastImageMs?: number;

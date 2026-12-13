@@ -13,9 +13,14 @@ with the redesigned v2.0.0 UI, Rust N-API face/pet engine, and full-precision
   Ente `mldata` sync independently of face indexing.
 - Indexes missing or newly uploaded images and live photos from **full-resolution
   originals** using FP32 EmbeddingGemma 2 (`vision_encoder.onnx` + `model.onnx`
-  via `onnxruntime-node` CUDA, up to `1120 -> 560 -> 280` visual token budget)
-  and uploads encrypted v2 `mldata` back to the server so both desktop and
-  mobile can search them.
+  in an isolated CUDA child worker with CPU fallback, up to `1120 -> 560 -> 280`
+  visual token budget) and uploads encrypted v2 `mldata` back to the server so
+  both desktop and mobile can search them.
+- **Zero idle memory/VRAM & CPU-only search:** The CUDA image worker is torn down
+  immediately when indexing completes (or after 15s idle), returning GPU VRAM and
+  image model weights to `0 MiB`. Search query encoding runs strictly on CPU
+  (`model.onnx` FP32 with `model_q4.onnx` fallback, `enableCpuMemArena: false`)
+  with zero GPU allocation and unloads after 30s idle.
 - ML Settings (`v2.0.0` drawer) displays live progress, active file/stage,
   library counts, image/query encoder precision & device latency, original-image
   source confirmation, and buttons to **Re-index entire library**, **Delete all
