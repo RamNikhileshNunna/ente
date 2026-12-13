@@ -37,6 +37,7 @@ process.parentPort.once("message", (e) => {
     expose(
         {
             fsStatMtime,
+            getCLIPRuntimeStatus,
             computeCLIPImageEmbedding,
             computeCLIPTextEmbeddingIfAvailable,
             detectFaces,
@@ -578,6 +579,27 @@ interface CLIPImageRuntime {
 let _clipImageRuntimePromise: Promise<CLIPImageRuntime> | undefined;
 let _clipImageInferenceQueue: Promise<unknown> = Promise.resolve();
 let _cudaSoftTokenBudgetIndex = 0;
+let _lastVisionDevice: "cuda" | "cpu" | undefined;
+let _lastTextDevice: "cuda" | "cpu" | undefined;
+let _lastTextPrecision: "FP32" | "Q4" = "FP32";
+let _lastImageMs: number | undefined;
+let _lastTextMs: number | undefined;
+
+export const getCLIPRuntimeStatus = async () => {
+    const softTokens =
+        _lastVisionDevice === "cpu" || _lastTextDevice === "cpu"
+            ? GEMMA2_SOFT_TOKEN_BUDGET_CPU
+            : (GEMMA2_SOFT_TOKEN_BUDGETS_CUDA[_cudaSoftTokenBudgetIndex] ??
+              GEMMA2_SOFT_TOKEN_BUDGET_CPU);
+    return {
+        model: `EmbeddingGemma 2 (${_lastTextPrecision})`,
+        textDevice: _lastTextDevice ?? "loading",
+        visionDevice: _lastVisionDevice ?? _lastTextDevice ?? "idle",
+        softTokens,
+        lastImageMs: _lastImageMs,
+        lastTextMs: _lastTextMs,
+    };
+};
 
 const cachedCLIPImageRuntime = (): Promise<CLIPImageRuntime> =>
     (_clipImageRuntimePromise ??= (async () => {
@@ -701,8 +723,11 @@ export const computeCLIPImageEmbedding = async (
                         "EmbeddingGemma 2 session produced no output tensor",
                     );
                 }
+                const elapsedMs = Date.now() - t;
+                _lastVisionDevice = runtime.visionDevice;
+                _lastImageMs = elapsedMs;
                 log.debugString(
-                    `ONNX/EmbeddingGemma2 FP32 image (${maxSoftTokens} tokens, ${runtime.visionDevice}) took ${Date.now() - t} ms`,
+                    `ONNX/EmbeddingGemma2 FP32 image (${maxSoftTokens} tokens, ${runtime.visionDevice}) took ${elapsedMs} ms`,
                 );
                 return l2NormalizeFloat32(outputTensor.data as Float32Array);
             } catch (err) {
@@ -900,6 +925,8 @@ const cachedCLIPTextRuntime = (): Promise<CLIPTextRuntime> =>
             }),
             Gemma2Tokenizer.fromTokenizerJsonPath(tokenizerPath),
         ]);
+        _lastTextDevice = active.device;
+        _lastTextPrecision = "FP32";
         return {
             session: active.session,
             device: active.device,
@@ -921,6 +948,8 @@ const cachedCLIPQ4TextRuntime = (): Promise<CLIPTextRuntime> =>
             }),
             Gemma2Tokenizer.fromTokenizerJsonPath(tokenizerPath),
         ]);
+        _lastTextDevice = active.device;
+        _lastTextPrecision = "FP32";
         return {
             session: active.session,
             device: active.device,
@@ -963,6 +992,8 @@ export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
     // search immediately from local Q4 weights if present instead of blocking.
     if (!activeRuntime && areCLIPQ4TextAssetsReadyLocally()) {
         activeRuntime = await cachedCLIPQ4TextRuntime();
+        _lastTextPrecision = "Q4";
+        _lastTextDevice = activeRuntime.device;
     }
 
     // Don't wait for an active download to complete.
@@ -974,6 +1005,7 @@ export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
     }
 
     const { session, tokenizer } = activeRuntime;
+    _lastTextDevice = activeRuntime.device;
     const formatted = formatGemma2SearchQuery(text);
     const tokenIds = tokenizer.tokenize(formatted);
     const seqLen = tokenIds.length;
@@ -991,9 +1023,9 @@ export const computeCLIPTextEmbeddingIfAvailable = async (text: string) => {
 
     const t = Date.now();
     const results = await session.run(feeds);
-    log.debugString(
-        `ONNX/EmbeddingGemma2 text embedding took ${Date.now() - t} ms`,
-    );
+    const elapsedMs = Date.now() - t;
+    _lastTextMs = elapsedMs;
+    log.debugString(`ONNX/EmbeddingGemma2 text embedding took ${elapsedMs} ms`);
     const outputTensor =
         results.sentence_embedding ?? Object.values(results)[0];
     if (!outputTensor) {

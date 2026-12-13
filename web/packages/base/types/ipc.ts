@@ -716,6 +716,15 @@ export interface Electron {
 
 export type UtilityProcessType = "ml";
 
+export interface CLIPRuntimeStatus {
+    model: string;
+    textDevice: "cuda" | "cpu" | "loading";
+    visionDevice: "cuda" | "cpu" | "idle";
+    softTokens: number;
+    lastImageMs?: number;
+    lastTextMs?: number;
+}
+
 /**
  * The shape of the object exposed by the Node.js utility process listening on
  * the other side message port that the web layer obtains by doing
@@ -727,6 +736,11 @@ export interface ElectronMLWorker {
      * given {@link path} on the user's file system.
      */
     fsStatMtime: (path: string) => Promise<number>;
+
+    /**
+     * Return current EmbeddingGemma 2 execution device, precision, and latency metrics.
+     */
+    getCLIPRuntimeStatus: () => Promise<CLIPRuntimeStatus>;
 
     /**
      * Return a CLIP embedding of the given image.

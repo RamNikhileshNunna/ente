@@ -4,7 +4,7 @@ import { assertionFailed } from "ente-base/assert";
 import { isHTTP4xxError, isHTTPErrorWithStatus } from "ente-base/http";
 import log from "ente-base/log";
 import { logUnhandledErrorsAndRejectionsInWorker } from "ente-base/log-web";
-import type { ElectronMLWorker } from "ente-base/types/ipc";
+import type { CLIPRuntimeStatus, ElectronMLWorker } from "ente-base/types/ipc";
 import { isNetworkDownloadError } from "ente-gallery/services/download";
 import type { ProcessableUploadItem } from "ente-gallery/services/upload";
 import { fileLogID, type EnteFile } from "ente-media/file";
@@ -110,15 +110,44 @@ interface IndexableItem {
  * In addition, MLWorker can also be invoked for interactive tasks: in
  * particular, for finding the closest CLIP match when the user does a search.
  */
+export interface MLWorkerActivity {
+    stage: "hydrating" | "downloading" | "indexing" | "uploading" | "idle";
+    currentItem?: string;
+    activeItemsCount: number;
+    hydratingProcessed?: number;
+    hydratingTotal?: number;
+}
+
+interface ActiveItemProgress {
+    title: string;
+    stage: "downloading" | "indexing" | "uploading";
+}
+
+const activeItemLabel = (file: EnteFile): string => {
+    const title = (file as { metadata?: { title?: unknown } }).metadata?.title;
+    return typeof title === "string" && title.trim().length > 0
+        ? title.trim()
+        : fileLogID(file);
+};
+
 export class MLWorker {
     /** The last known state of the worker. */
     public state: WorkerState = "init";
     /** If the worker is currently clustering, then its last known progress. */
     public clusteringProgress: ClusteringProgress | undefined;
+    /** Live description of what the worker is currently indexing or fetching. */
+    public activity: MLWorkerActivity = {
+        stage: "idle",
+        activeItemsCount: 0,
+    };
 
     private electron: ElectronMLWorker | undefined;
     private delegate: MLWorkerDelegate | undefined;
     private liveQ: IndexableItem[] = [];
+    private activeItems = new Map<number, ActiveItemProgress>();
+    private hydratingProgress:
+        | { processed: number; total: number }
+        | undefined;
     private idleTimeout: ReturnType<typeof setTimeout> | undefined;
     private idleDuration = idleDurationStart; /* unit: seconds */
     /** Resolvers for pending promises returned from calls to {@link index}. */
@@ -253,7 +282,10 @@ export class MLWorker {
                 items,
                 this.electron!,
                 this.delegate,
+                (file, stage) => this.setActiveItem(file, stage),
+                (fileID) => this.clearActiveItem(fileID),
             );
+            this.syncActivity(false);
             if (indexedCount > 0) {
                 // We made some progress, so there are no complete blockers
                 // (e.g. network being offline). Reset the idle duration and
@@ -291,6 +323,53 @@ export class MLWorker {
         // channel so that it can update the clusters and people.
         if (onNextIdles.length == 0 && countSinceLastIdle > 0) {
             this.delegate?.workerDidUnawaitedIndex();
+        }
+    }
+
+    /** Return active EmbeddingGemma 2 device, model precision, and latency metrics. */
+    async getRuntimeStatus(): Promise<CLIPRuntimeStatus | undefined> {
+        return this.electron?.getCLIPRuntimeStatus();
+    }
+
+    private syncActivity(notify = true) {
+        if (this.activeItems.size > 0) {
+            const items = [...this.activeItems.values()];
+            const first = items[items.length - 1]!;
+            this.activity = {
+                stage: first.stage,
+                currentItem: first.title,
+                activeItemsCount: items.length,
+            };
+        } else if (this.hydratingProgress) {
+            this.activity = {
+                stage: "hydrating",
+                activeItemsCount: 0,
+                hydratingProcessed: this.hydratingProgress.processed,
+                hydratingTotal: this.hydratingProgress.total,
+            };
+        } else {
+            this.activity = {
+                stage: "idle",
+                activeItemsCount: 0,
+            };
+        }
+        if (notify) this.delegate?.workerDidUpdateStatus();
+    }
+
+    private setActiveItem(
+        file: EnteFile,
+        stage: ActiveItemProgress["stage"],
+    ) {
+        this.activeItems.set(file.id, {
+            title: activeItemLabel(file),
+            stage,
+        });
+        this.syncActivity(true);
+    }
+
+    private clearActiveItem(fileID: number) {
+        if (this.activeItems.delete(fileID)) {
+            this.syncActivity(false);
         }
     }
 
@@ -341,6 +420,8 @@ export class MLWorker {
             (file) => !cached.has(file.id),
         );
         this.state = "fetching";
+        this.hydratingProgress = { processed: 0, total: pending.length };
+        this.syncActivity(true);
         // Bound both network concurrency and decrypted data held in memory.
         // Serial requests leave large libraries waiting on network round trips.
         for (let offset = 0; offset < pending.length; offset += 800) {
@@ -367,8 +448,15 @@ export class MLWorker {
                     }
                 }),
             );
+            this.hydratingProgress = {
+                processed: Math.min(pending.length, offset + 800),
+                total: pending.length,
+            };
+            this.syncActivity(true);
             await wait(0);
         }
+        this.hydratingProgress = undefined;
+        this.syncActivity(false);
         const afterHydrateCached = new Set(await savedCLIPFileIDs());
         const missingClipImageIDs = pending
             .filter(
@@ -435,6 +523,11 @@ const indexNextBatch = async (
     items: IndexableItem[],
     electron: ElectronMLWorker,
     delegate: MLWorkerDelegate | undefined,
+    onStageChange?: (
+        file: EnteFile,
+        stage: ActiveItemProgress["stage"],
+    ) => void,
+    onItemDone?: (fileID: number) => void,
 ) => {
     // Don't try to index if we wouldn't be able to upload them anyway. The
     // liveQ has already been drained, but that's fine, it'll be rare that we
@@ -458,15 +551,17 @@ const indexNextBatch = async (
                 // Use an IIFE to capture the value of j at the time of
                 // invocation.
                 tasks[j] = ((item: IndexableItem, j: number) =>
-                    index(item, electron)
+                    index(item, electron, onStageChange)
                         .then((savedClip) => {
                             if (savedClip) savedClips.push(savedClip);
+                            onItemDone?.(item.file.id);
                             tasks[j] = undefined;
                         })
                         .catch((e: unknown) => {
                             const f = fileLogID(item.file);
                             log.error(`Failed to index ${f}`, e);
                             failureCount++;
+                            onItemDone?.(item.file.id);
                             tasks[j] = undefined;
                         }))(items[i++]!, j);
             }
@@ -575,6 +670,10 @@ const isCLIPImageSupported = (file: EnteFile): boolean =>
 const index = async (
     { file, processableUploadItem, remoteMLData }: IndexableItem,
     electron: ElectronMLWorker,
+    onStageChange?: (
+        file: EnteFile,
+        stage: ActiveItemProgress["stage"],
+    ) => void,
 ): Promise<LocalCLIPIndex | undefined> => {
     const f = fileLogID(file);
     const fileID = file.id;
@@ -618,6 +717,7 @@ const index = async (
     }
 
     // At least one ML data type still needs to be generated locally.
+    onStageChange?.(file, "downloading");
 
     let renderableBlob: Blob;
     try {
@@ -649,6 +749,7 @@ const index = async (
     }
 
     try {
+        onStageChange?.(file, "indexing");
         let faceIndex: FaceIndex;
         let clipIndex: CLIPIndex | undefined;
 
@@ -713,6 +814,7 @@ const index = async (
         };
 
         log.debug(() => ["Uploading ML data", rawMLData]);
+        onStageChange?.(file, "uploading");
 
         try {
             const lastUpdatedAt = remoteMLData?.updatedAt ?? 0;

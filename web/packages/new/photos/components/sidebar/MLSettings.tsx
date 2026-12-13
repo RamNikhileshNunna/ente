@@ -5,6 +5,7 @@ import {
     Divider,
     FormControlLabel,
     FormGroup,
+    LinearProgress,
     Link,
     Stack,
     Typography,
@@ -20,6 +21,7 @@ import { useBaseContext } from "ente-base/context";
 import {
     disableML,
     enableML,
+    refreshMLStatus,
     type MLStatus,
 } from "ente-new/photos/services/ml";
 import { t } from "i18next";
@@ -51,6 +53,13 @@ export const MLSettings: React.FC<NestedSidebarDrawerVisibilityProps> = ({
     });
 
     const handleDisableML = useWrapAsyncOperation(disableML);
+
+    useEffect(() => {
+        if (!open) return;
+        refreshMLStatus();
+        const timer = setInterval(refreshMLStatus, 1500);
+        return () => clearInterval(timer);
+    }, [open]);
 
     let component: React.ReactNode;
     if (!mlStatus) {
@@ -253,8 +262,74 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
             break;
     }
 
-    // Show processed as percentages instead of potentially confusing counts.
-    const processed = `${nTotalFiles ? Math.round((100 * nSyncedFiles) / nTotalFiles) : 100}%`;
+    // Show processed as percentages along with exact counts and active task info.
+    const percent = nTotalFiles
+        ? Math.min(100, Math.round((100 * nSyncedFiles) / nTotalFiles))
+        : 100;
+    const details = mlStatus.details;
+    const processed =
+        nTotalFiles > 0
+            ? `${percent}% (${nSyncedFiles.toLocaleString()} / ${nTotalFiles.toLocaleString()})`
+            : `${percent}%`;
+
+    let activitySummary: string;
+    switch (details?.currentStage) {
+        case "downloading":
+            activitySummary = "Downloading photo";
+            break;
+        case "indexing":
+            activitySummary = "Computing FP32 & face embeddings";
+            break;
+        case "uploading":
+            activitySummary = "Syncing encrypted mldata to cloud";
+            break;
+        case "hydrating": {
+            const done = details.hydratingProcessed ?? 0;
+            const total = details.hydratingTotal ?? 0;
+            activitySummary =
+                total > 0
+                    ? `Checking cloud vectors (${done.toLocaleString()} / ${total.toLocaleString()})`
+                    : "Checking cloud vectors";
+            break;
+        }
+        case "clustering":
+            activitySummary = `Clustering faces (${nSyncedFiles.toLocaleString()} / ${nTotalFiles.toLocaleString()})`;
+            break;
+        default:
+            activitySummary =
+                phase === "done"
+                    ? "Idle — library up to date"
+                    : phase === "scheduled" && (details?.nPendingFiles ?? 0) > 0
+                      ? `${details!.nPendingFiles.toLocaleString()} photos queued`
+                      : "Waiting";
+            break;
+    }
+
+    const activeFileLine = details?.currentItem
+        ? details.activeItemsCount && details.activeItemsCount > 1
+            ? `${details.currentItem} (+${details.activeItemsCount - 1} more)`
+            : details.currentItem
+        : undefined;
+
+    const runtime = details?.runtime;
+    const formatDevice = (dev: "cuda" | "cpu" | "loading" | "idle") => {
+        switch (dev) {
+            case "cuda":
+                return "NVIDIA CUDA GPU";
+            case "cpu":
+                return "CPU";
+            case "loading":
+                return "Initializing...";
+            default:
+                return "Ready";
+        }
+    };
+    const visionComputeText = runtime
+        ? `${formatDevice(runtime.visionDevice)} · ${runtime.softTokens.toLocaleString()} tokens${runtime.lastImageMs !== undefined ? ` (${runtime.lastImageMs} ms)` : ""}`
+        : "EmbeddingGemma 2 FP32";
+    const textComputeText = runtime
+        ? `${formatDevice(runtime.textDevice)}${runtime.lastTextMs !== undefined ? ` (${runtime.lastTextMs} ms)` : ""}`
+        : "Ready";
 
     const confirmDisableML = () =>
         showMiniDialog({
@@ -267,8 +342,39 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
             },
         });
 
+    const infoRow = (label: string, value: string, highlight?: boolean) => (
+        <Stack
+            direction="row"
+            sx={{
+                gap: 2,
+                px: 2,
+                py: 1.25,
+                justifyContent: "space-between",
+                alignItems: "center",
+            }}
+        >
+            <Typography variant="small" sx={{ color: "text.faint", flexShrink: 0 }}>
+                {label}
+            </Typography>
+            <Typography
+                variant="small"
+                sx={{
+                    textAlign: "right",
+                    color: highlight ? "warning.main" : "text.base",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "65%",
+                }}
+                title={value}
+            >
+                {value}
+            </Typography>
+        </Stack>
+    );
+
     return (
-        <Stack sx={{ px: "16px", py: "20px", gap: 4 }}>
+        <Stack sx={{ px: "16px", py: "20px", gap: 3 }}>
             <Stack sx={{ gap: 3 }}>
                 <RowButtonGroup>
                     <RowSwitch
@@ -286,7 +392,7 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
                         gap: 2,
                         px: 2,
                         pt: 1,
-                        pb: 2,
+                        pb: 1.5,
                         justifyContent: "space-between",
                     }}
                 >
@@ -295,14 +401,21 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
                     </Typography>
                     <Typography>{status}</Typography>
                 </Stack>
+                <Box sx={{ px: 2, pb: 1.5 }}>
+                    <LinearProgress
+                        variant="determinate"
+                        value={percent}
+                        sx={{ borderRadius: 1, height: 6 }}
+                    />
+                </Box>
                 <Divider sx={{ mx: 1.5 }} />
                 <Stack
                     direction="row"
                     sx={{
                         gap: 2,
                         px: 2,
-                        pt: 2,
-                        pb: 1,
+                        pt: 1.5,
+                        pb: 1.25,
                         justifyContent: "space-between",
                     }}
                 >
@@ -313,6 +426,74 @@ const ManageML: React.FC<ManageMLProps> = ({ mlStatus, onDisableML }) => {
                         {processed}
                     </Typography>
                 </Stack>
+                <Divider sx={{ mx: 1.5 }} />
+                {infoRow("Activity", activitySummary)}
+                {activeFileLine && (
+                    <>
+                        <Divider sx={{ mx: 1.5 }} />
+                        {infoRow("Current photo", activeFileLine)}
+                    </>
+                )}
+            </Stack>
+
+            {details && (
+                <Stack>
+                    <Typography
+                        variant="small"
+                        sx={{ color: "text.faint", px: 2, pb: 0.75 }}
+                    >
+                        Library Index
+                    </Typography>
+                    {infoRow(
+                        "Searchable photos",
+                        details.nClipIndexed.toLocaleString(),
+                    )}
+                    <Divider sx={{ mx: 1.5 }} />
+                    {infoRow(
+                        "Face-indexed files",
+                        details.nFaceIndexed.toLocaleString(),
+                    )}
+                    {(details.nPendingFiles > 0 || phase !== "done") && (
+                        <>
+                            <Divider sx={{ mx: 1.5 }} />
+                            {infoRow(
+                                "Remaining queue",
+                                details.nPendingFiles.toLocaleString(),
+                            )}
+                        </>
+                    )}
+                    {details.nFailedFiles > 0 && (
+                        <>
+                            <Divider sx={{ mx: 1.5 }} />
+                            {infoRow(
+                                "Failed / skipped",
+                                details.nFailedFiles.toLocaleString(),
+                                phaseFailed,
+                            )}
+                        </>
+                    )}
+                </Stack>
+            )}
+
+            <Stack>
+                <Typography
+                    variant="small"
+                    sx={{ color: "text.faint", px: 2, pb: 0.75 }}
+                >
+                    Engine & Sync
+                </Typography>
+                {infoRow(
+                    "Model",
+                    runtime
+                        ? `${runtime.model} · 768d`
+                        : "EmbeddingGemma 2 (FP32 · 768d)",
+                )}
+                <Divider sx={{ mx: 1.5 }} />
+                {infoRow("Image encoder", visionComputeText)}
+                <Divider sx={{ mx: 1.5 }} />
+                {infoRow("Query encoder", textComputeText)}
+                <Divider sx={{ mx: 1.5 }} />
+                {infoRow("Cloud sync", "Encrypted (Desktop & Mobile)")}
             </Stack>
         </Stack>
     );

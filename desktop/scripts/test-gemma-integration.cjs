@@ -210,13 +210,26 @@ function load(name) {
     // preserves existing face + unknown fields, uploads mldata, and makes it searchable.
     const vec4 = Array.from({ length: 768 }, (_, i) => (i === 2 ? 1 : 0));
     worker.electron = {
+        getCLIPRuntimeStatus: async () => ({
+            model: "EmbeddingGemma 2 (FP32)",
+            textDevice: "cuda",
+            visionDevice: "cuda",
+            softTokens: 1120,
+            lastImageMs: 638,
+            lastTextMs: 88,
+        }),
         computeCLIPImageEmbedding: async () => Float32Array.from(vec4),
     };
+    const runtimeStatus = await worker.getRuntimeStatus();
+    assert.equal(runtimeStatus.model, "EmbeddingGemma 2 (FP32)");
+    assert.equal(runtimeStatus.visionDevice, "cuda");
+    assert.equal(runtimeStatus.softTokens, 1120);
     worker.state = "idle";
     nextIndexableIDs = [4];
     const processedCount = await worker.index();
     clearTimeout(worker.idleTimeout);
     assert.equal(processedCount, 1);
+    assert.equal(worker.activity.stage, "idle");
     assert.equal(uploadedMLData.get(4).updatedAt, 42);
     assert.equal(uploadedMLData.get(4).raw.custom.keep, 1);
     assert.equal(uploadedMLData.get(4).raw.face.client, "mobile");

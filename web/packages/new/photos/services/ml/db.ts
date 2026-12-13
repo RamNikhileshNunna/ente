@@ -386,17 +386,22 @@ export const resetFailedFileStatuses = async () => {
  */
 export const savedIndexCounts = async () => {
     const db = await mlDB();
-    const tx = db.transaction("file-status", "readonly");
-    const indexableCount = await tx.store
-        .index("status")
-        .count(IDBKeyRange.only("indexable"));
-    const indexedCount = await tx.store
-        .index("status")
-        .count(IDBKeyRange.only("indexed"));
-    const failedCount = await tx.store
-        .index("status")
-        .count(IDBKeyRange.only("failed"));
-    return { indexableCount, indexedCount, failedCount };
+    const tx = db.transaction(
+        ["file-status", "clip-index", "face-index"],
+        "readonly",
+    );
+    const fileStatusStore = tx.objectStore("file-status");
+    const [indexableCount, indexedCount, failedCount, clipCount, faceCount] =
+        await Promise.all([
+            fileStatusStore
+                .index("status")
+                .count(IDBKeyRange.only("indexable")),
+            fileStatusStore.index("status").count(IDBKeyRange.only("indexed")),
+            fileStatusStore.index("status").count(IDBKeyRange.only("failed")),
+            tx.objectStore("clip-index").count(),
+            tx.objectStore("face-index").count(),
+        ]);
+    return { indexableCount, indexedCount, failedCount, clipCount, faceCount };
 };
 
 /**

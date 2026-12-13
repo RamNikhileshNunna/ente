@@ -6,6 +6,7 @@ import { proxy, transfer } from "comlink";
 import { ensureLocalUser } from "ente-accounts/services/user";
 import { isDesktop } from "ente-base/app";
 import { blobCache } from "ente-base/blob-cache";
+import type { CLIPRuntimeStatus } from "ente-base/types/ipc";
 import { ensureElectron } from "ente-base/electron";
 import log from "ente-base/log";
 import { ensureMasterKeyFromSession } from "ente-base/session";
@@ -43,7 +44,7 @@ import {
     type PeopleState,
     type PersonSuggestionUpdates,
 } from "./people";
-import { MLWorker } from "./worker";
+import { MLWorker, type MLWorkerActivity } from "./worker";
 import type { CLIPMatches } from "./worker-types";
 
 /**
@@ -438,6 +439,19 @@ export const indexNewUpload = (
     void worker().then((w) => w.onUpload(file, processableUploadItem));
 };
 
+export interface MLDetails {
+    nClipIndexed: number;
+    nFaceIndexed: number;
+    nPendingFiles: number;
+    nFailedFiles: number;
+    currentStage?: MLWorkerActivity["stage"] | "clustering";
+    currentItem?: string;
+    activeItemsCount?: number;
+    hydratingProcessed?: number;
+    hydratingTotal?: number;
+    runtime?: CLIPRuntimeStatus;
+}
+
 export type MLStatus =
     | { phase: "disabled" /* The ML remote flag is off */ }
     | {
@@ -477,6 +491,10 @@ export type MLStatus =
            * The total number of files that are eligible for indexing.
            */
           nTotalFiles: number;
+          /**
+           * Detailed vector, queue, active-item, and hardware metrics for the ML settings view.
+           */
+          details?: MLDetails;
       };
 
 /**
@@ -524,6 +542,11 @@ const triggerStatusUpdate = () => void updateMLStatusSnapshot();
 const updateMLStatusSnapshot = async () =>
     setMLStatusSnapshot(await getMLStatus());
 
+/** Trigger an immediate refresh of the ML status snapshot (e.g. while viewing ML Settings). */
+export const refreshMLStatus = () => {
+    if (_state.isMLEnabled) void updateMLStatusSnapshot();
+};
+
 const setMLStatusSnapshot = (snapshot: MLStatus) => {
     _state.mlStatusSnapshot = snapshot;
     _state.mlStatusListeners.forEach((l) => l());
@@ -537,19 +560,35 @@ const getMLStatus = async (): Promise<MLStatus> => {
 
     const w = await worker();
 
-    // The worker has a clustering progress set iff it is clustering. This
-    // overrides other behaviours.
-    const clusteringProgress = await w.clusteringProgress;
+    const [
+        clusteringProgress,
+        state,
+        activity,
+        runtime,
+        { indexedCount, indexableCount, failedCount, clipCount, faceCount },
+    ] = await Promise.all([
+        w.clusteringProgress,
+        w.state,
+        w.activity,
+        w.getRuntimeStatus(),
+        savedIndexCounts(),
+    ]);
+
     if (clusteringProgress) {
         return {
             phase: "clustering",
             nSyncedFiles: clusteringProgress.completed,
             nTotalFiles: clusteringProgress.total,
+            details: {
+                nClipIndexed: clipCount,
+                nFaceIndexed: faceCount,
+                nPendingFiles: indexableCount,
+                nFailedFiles: failedCount,
+                currentStage: "clustering",
+                runtime,
+            },
         };
     }
-
-    const { indexedCount, indexableCount, failedCount } =
-        await savedIndexCounts();
 
     // During live uploads, the indexable count remains zero even as the indexer
     // is processing the newly uploaded items. This is because these "live
@@ -560,7 +599,6 @@ const getMLStatus = async (): Promise<MLStatus> => {
 
     let phase: MLStatus["phase"];
     let phaseFailed = false;
-    const state = await w.state;
     if (state == "indexing" || state == "fetching") {
         phase = state;
     } else if (state == "init" || indexableCount > 0) {
@@ -575,6 +613,18 @@ const getMLStatus = async (): Promise<MLStatus> => {
         phaseFailed,
         nSyncedFiles: indexedCount,
         nTotalFiles: indexableCount + indexedCount,
+        details: {
+            nClipIndexed: clipCount,
+            nFaceIndexed: faceCount,
+            nPendingFiles: indexableCount,
+            nFailedFiles: failedCount,
+            currentStage: activity.stage,
+            currentItem: activity.currentItem,
+            activeItemsCount: activity.activeItemsCount,
+            hydratingProcessed: activity.hydratingProcessed,
+            hydratingTotal: activity.hydratingTotal,
+            runtime,
+        },
     };
 };
 
@@ -600,7 +650,7 @@ const setInterimScheduledStatus = () => {
     setMLStatusSnapshot({ phase: "scheduled", nSyncedFiles, nTotalFiles });
 };
 
-const workerDidUpdateStatus = throttled(updateMLStatusSnapshot, 2000);
+const workerDidUpdateStatus = throttled(updateMLStatusSnapshot, 500);
 
 /**
  * A function that can be used to subscribe to updates to {@link Person}s.
