@@ -9,12 +9,13 @@ This build uses the self-hosted API configured in
 available. Sign in and enable Machine learning in settings. Initial library and
 vector downloads take time; later searches use the cached vectors.
 
-The image vectors come from the existing Python GPU indexer and encrypted Ente
-mldata sync. This app accepts version 2, finite 768-dimensional embeddings. It
-hydrates them independently of face indexing, so completed or failed face work
-does not prevent visual search. Text queries run locally through the native
-ONNX EmbeddingGemma 2 Q4 model. The image encoder in this desktop fork remains
-disabled; newly added photos need the existing external image-indexing pipeline.
+The app hydrates existing version 2, finite 768-dimensional embeddings from
+encrypted Ente `mldata` sync independently of face indexing, and indexes any
+remaining or newly uploaded images directly on desktop using full-precision
+(FP32) EmbeddingGemma 2 ONNX (`vision_encoder.onnx` + `model.onnx` on CUDA GPU
+with CPU fallback, uploading encrypted v2 `mldata` back to the server so both
+desktop and mobile can search them). Text queries run through FP32 `model.onnx`
+(or `model_q4.onnx` if present locally while FP32 weights download).
 
 To rebuild and install after source changes:
 

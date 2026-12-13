@@ -733,12 +733,12 @@ export interface ElectronMLWorker {
      *
      * See: [Note: Natural language search using CLIP]
      *
-     * The input is a opaque float32 array representing the image. The layout
-     * and exact encoding of the input is specific to the runtime (ONNX) and the
-     * ML model (a MobileCLIP variant) we use. In particular, the image
-     * pre-processing happens within our model itself.
+     * The input is an RGBA uint8 buffer (`[H, W, 4]`) representing the image.
+     * Preprocessing (antialiased bicubic resize + patchification) and
+     * full-precision EmbeddingGemma 2 ONNX inference happen in the Electron ML
+     * utility process.
      *
-     * @returns A CLIP embedding (an array of 512 floating point values).
+     * @returns A CLIP embedding (an array of 768 floating point values).
      */
     computeCLIPImageEmbedding: (
         input: Uint8ClampedArray,

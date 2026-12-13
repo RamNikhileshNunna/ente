@@ -24,7 +24,7 @@ ln -sfn "$release_dir" "$install_root/current"
 model_source="$HOME/.local/share/ente_gemma/models/embeddinggemma-2-onnx"
 model_destination="$HOME/.config/ente-gemma-desktop/ente/models/embeddinggemma2"
 mkdir -p "$model_destination"
-for model_file in model_q4.onnx model_q4.onnx_data; do
+for model_file in model.onnx model.onnx_data vision_encoder.onnx vision_encoder.onnx_data model_q4.onnx model_q4.onnx_data; do
     if [[ -f "$model_source/onnx/$model_file" && ! -e "$model_destination/$model_file" ]]; then
         cp --reflink=auto "$model_source/onnx/$model_file" "$model_destination/$model_file"
     fi

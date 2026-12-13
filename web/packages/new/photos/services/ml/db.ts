@@ -252,6 +252,32 @@ export const saveCLIPIndexes = async (indexes: LocalCLIPIndex[]) => {
 };
 
 /**
+ * Re-queue files currently marked `"indexed"` (e.g. face-only uploads from
+ * mobile or earlier builds) when they are missing a local v2 CLIP embedding.
+ * Files marked `"failed"` are left untouched so permanently unreadable items do
+ * not retry in a loop.
+ */
+export const markFilesIndexableForMissingCLIP = async (fileIDs: number[]) => {
+    if (!fileIDs.length) return;
+    const tx = (await mlDB()).transaction("file-status", "readwrite");
+    await Promise.all([
+        ...fileIDs.map(async (fileID) => {
+            const existing = await tx.store.get(fileID);
+            if (!existing) {
+                await tx.store.put(newFileStatus(fileID));
+            } else if (existing.status === "indexed") {
+                await tx.store.put({
+                    ...existing,
+                    status: "indexable",
+                    failureCount: 0,
+                });
+            }
+        }),
+        tx.done,
+    ]);
+};
+
+/**
  * Record the existence of a file so that entities in the ML universe know about
  * it (e.g. can index it if it is new and it needs indexing).
  *
